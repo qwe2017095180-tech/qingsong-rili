@@ -1057,6 +1057,7 @@ function renderSettings() {
         </div>
         <div id="settingsApiFields">
           <div class="provider-tip" id="settingsProviderTip" style="margin-top:10px"></div>
+          <p class="setup-privacy" style="margin-top:8px"><strong>消息如何处理：</strong>如果 AI 接口在本机以外，整理时会把所选群聊的部分消息文本或手动粘贴的通知发给该接口处理。请先确认你愿意把这些内容交给该服务。</p>
           <div style="display:flex;justify-content:flex-end;margin-top:8px">
             <a id="settingsConsoleLink" class="setup-link" target="_blank" rel="noopener noreferrer" hidden>获取 API Key ↗</a>
           </div>
@@ -1074,6 +1075,7 @@ function renderSettings() {
           </details>
         </div>
         <div id="settingsWorkbuddyFields" hidden style="margin-top:10px">
+          <p class="setup-privacy">整理时，待整理文本会交给 WorkBuddy，实际处理位置取决于 WorkBuddy 的配置。</p>
           <div class="provider-tip">${env.workbuddyCli ? `已检测到本机 WorkBuddy 命令行（${esc(env.workbuddyCli)}），点下方按钮打开终端输入 /login 完成授权。` : '本机未检测到 WorkBuddy 命令行，建议切换 DeepSeek 等 API Key 渠道。'}</div>
           <div class="ai-action-row">
             <button type="button" class="btn ghost" id="settingsWorkbuddyLogin" ${env.workbuddyCli ? '' : 'disabled'}>打开账号登录终端</button>
