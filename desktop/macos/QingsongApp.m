@@ -17,7 +17,17 @@
     [self setupMenu];
     [self setupWindow];
     [self showSplash:@"正在启动轻松日程…" isError:NO];
+    [self probeWechatContainerAccess];
     [self bootstrapServer];
+}
+
+- (void)probeWechatContainerAccess {
+    // 由桌面 App 发起容器访问，让 macOS 在需要时显示系统授权弹窗。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *xwechatPath = [NSHomeDirectory() stringByAppendingPathComponent:
+            @"Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"];
+        [[NSFileManager defaultManager] contentsOfDirectoryAtPath:xwechatPath error:NULL];
+    });
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -77,6 +87,10 @@
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"打开数据目录" action:@selector(openDataFolder) keyEquivalent:@""];
     [appMenu addItemWithTitle:@"在浏览器中打开" action:@selector(openInBrowser) keyEquivalent:@""];
+    NSMenuItem *fullDiskAccessItem = [appMenu addItemWithTitle:@"打开完全磁盘访问权限设置…"
+                                                      action:@selector(openFullDiskAccessSettings)
+                                               keyEquivalent:@""];
+    fullDiskAccessItem.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"隐藏轻松日程" action:@selector(hide:) keyEquivalent:@"h"];
     [appMenu addItemWithTitle:@"退出轻松日程" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -133,6 +147,10 @@
     if (self.serverURL) {
         [[NSWorkspace sharedWorkspace] openURL:self.serverURL];
     }
+}
+- (void)openFullDiskAccessSettings {
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"];
+    [[NSWorkspace sharedWorkspace] openURL:url];
 }
 
 #pragma mark - Server Discovery & Startup

@@ -1,7 +1,7 @@
 {
-  "version": "1.3.8",
-  "releasedAt": "2026-11-28",
-  "notes": "修复 Windows 微信整理不触发自动同步、WorkBuddy/DSH/豆包/Antigravity 等外部桌面助手无法弹出窗口与命令行找不到的问题；全平台默认更新改走加速镜像；首次打开强制引导并配备 4 步全链路真实检测。",
+  "version": "1.3.9",
+  "releasedAt": "2026-12-15",
+  "notes": "修复 macOS 隐私权限拦截微信目录时误报目录缺失（FileNotFoundError）的问题：新增真实权限探测、清晰中文授权引导、一键跳转系统「完全磁盘访问权限」与定位 App，并在 macOS 桌面版启动时主动触发系统授权提示。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }

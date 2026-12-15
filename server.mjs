@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { store, cryptoId, norm, textSim } from './lib/store.mjs';
 import { listChats, readChat, messagesToText, wechatReady, wechatDiagnostics, syncWechatWindows } from './lib/wechat.mjs';
 import { organizeWithModel, backendStatus, checkBackend, workbuddyCli, isWindowsNodeScript } from './lib/workbuddy-model.mjs';
@@ -316,6 +317,24 @@ async function readBody(req) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
+function sendWechatReadError(res, error, { setup = false } = {}) {
+  if (error.needsFullDiskAccess || error.code === 'MACOS_FDA_REQUIRED') {
+    return send(res, 400, {
+      ok: false,
+      error: error.message,
+      code: 'MACOS_FDA_REQUIRED',
+      needsFullDiskAccess: true,
+      wechat: wechatDiagnostics(),
+    });
+  }
+  if (!setup) return send(res, 400, { ok: false, error: error.message });
+  return send(res, 400, {
+    ok: false,
+    error: `读取微信聊天记录失败：${String(error.message || error).slice(0, 180)}`,
+    wechat: wechatDiagnostics(),
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const p = url.pathname;
@@ -581,16 +600,50 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (p === '/api/setup/test-wechat' && req.method === 'POST') {
-      const wx = wechatDiagnostics();
-      if (!wx.ready) {
-        return send(res, 400, {
-          ok: false,
-          error: '未找到微信读取环境（.venv 或 query.py 缺失），请按下方对应系统教程完成安装后重试',
-          wechat: wx,
-        });
+    if (p === '/api/system/open-fda' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      const port = req.socket.localPort;
+      if (![`http://127.0.0.1:${port}`, `http://localhost:${port}`].includes(origin)) {
+        return send(res, 403, { ok: false, error: '请从轻松日程页面打开权限设置' });
       }
+      if (process.platform !== 'darwin') {
+        return send(res, 400, { ok: false, error: '完全磁盘访问权限设置仅适用于 macOS' });
+      }
+
+      const revealApp = (await readBody(req))?.revealApp === true;
+      let appPath;
+      if (revealApp) {
+        appPath = ['/Applications/轻松日程.app', path.join(__dirname, 'dist', '轻松日程.app')]
+          .find((candidate) => fs.existsSync(candidate));
+        if (!appPath) return send(res, 404, { ok: false, error: '未找到轻松日程.app' });
+      }
+
+      const args = revealApp
+        ? ['-R', appPath]
+        : ['x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'];
       try {
+        const child = spawn('open', args, { detached: true, stdio: 'ignore' });
+        await once(child, 'spawn');
+        child.unref();
+        return send(res, 200, revealApp ? { ok: true, revealed: appPath } : { ok: true });
+      } catch (e) {
+        const action = revealApp ? '定位轻松日程.app' : '打开完全磁盘访问权限设置';
+        return send(res, 500, { ok: false, error: `${action}失败：${e.message}` });
+      }
+    }
+
+    if (p === '/api/setup/test-wechat' && req.method === 'POST') {
+      try {
+        if (!wechatReady()) {
+          const wx = wechatDiagnostics();
+          if (wx.checks.diskAccess) {
+            return send(res, 400, {
+              ok: false,
+              error: '未找到微信读取环境（.venv 或 query.py 缺失），请按下方对应系统教程完成安装后重试',
+              wechat: wx,
+            });
+          }
+        }
         if (process.platform === 'win32') {
           await syncWechatWindows({ coreOnly: true }).catch(() => {});
         }
@@ -603,23 +656,23 @@ const server = http.createServer(async (req, res) => {
           groupCount,
           friendCount,
           chats,
-          wechat: wx,
+          wechat: wechatDiagnostics(),
         });
       } catch (e) {
-        return send(res, 400, {
-          ok: false,
-          error: `读取微信聊天记录失败：${String(e.message || e).slice(0, 180)}`,
-          wechat: wx,
-        });
+        return sendWechatReadError(res, e, { setup: true });
       }
     }
 
     if (p === '/api/groups' && req.method === 'POST') {
-      if (process.platform === 'win32') {
-        await syncWechatWindows({ coreOnly: true }).catch(() => {});
+      try {
+        if (process.platform === 'win32') {
+          await syncWechatWindows({ coreOnly: true }).catch(() => {});
+        }
+        const chats = await listChats();
+        return send(res, 200, { chats });
+      } catch (e) {
+        return sendWechatReadError(res, e);
       }
-      const chats = await listChats();
-      return send(res, 200, { chats });
     }
 
     if (p === '/api/fun/run' && req.method === 'POST') {

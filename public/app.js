@@ -33,6 +33,7 @@ const app = {
   settingsGroupMode: 'notice', // notice | fun
   groupCache: null,
   groupLoading: false,
+  groupNeedsFda: false,
   groupQuery: '',
   disconnected: false,
   draft: null,
@@ -917,6 +918,7 @@ async function loadGroups({ force = false } = {}) {
   }
   if (app.groupLoading) return false;
   app.groupLoading = true;
+  app.groupNeedsFda = false;
   if (force) {
     app.groupCache = null;
     app.groupError = null;
@@ -928,6 +930,7 @@ async function loadGroups({ force = false } = {}) {
   try {
     const res = await api('/api/groups', { method: 'POST' });
     app.groupCache = Array.isArray(res.chats) ? res.chats : [];
+    app.groupNeedsFda = res.needsFullDiskAccess === true;
     if (res.ok === false) app.groupError = res.error || '读取失败';
   } catch (err) {
     app.groupCache = [];
@@ -964,7 +967,35 @@ async function retryGroups() {
   }
 }
 
+const MAC_FDA_GUIDANCE = 'macOS 隐私保护拦截了微信数据目录读取。请在「完全磁盘访问权限」中勾选或拖入「轻松日程」。如刚更新过版本，请关闭权限开关后再打开。授权后按 Cmd+Q 完全退出，再重新打开轻松日程。';
+
+async function openMacFdaSettings(revealApp = false) {
+  const action = revealApp ? '定位轻松日程.app' : '打开完全磁盘访问权限设置';
+  try {
+    const res = await api('/api/system/open-fda', { method: 'POST', body: JSON.stringify({ revealApp }) });
+    toast(res.ok ? `已${action}` : (res.error || `${action}失败`));
+  } catch (error) {
+    toast(error.message || `${action}失败`);
+  }
+}
+
+function macFdaButtonsHtml() {
+  return `
+    <button type="button" class="btn ghost" onclick="openMacFdaSettings()">🔓 打开完全磁盘访问设置</button>
+    <button type="button" class="btn ghost" onclick="openMacFdaSettings(true)">📂 定位轻松日程.app</button>
+  `;
+}
+
 function groupEmptyHtml() {
+  if (app.groupNeedsFda) {
+    return `<div class="grp-empty">
+      <div>${esc(MAC_FDA_GUIDANCE)}</div>
+      <div class="top-actions" style="justify-content:center;margin-top:10px">
+        ${macFdaButtonsHtml()}
+        <button type="button" class="btn ghost" onclick="retryGroups()">🔄 已授权，重试读取</button>
+      </div>
+    </div>`;
+  }
   if (!app.groupError) return '<div class="grp-empty">正在读取微信群列表…</div>';
   return `<div class="grp-empty">读取失败：${esc(app.groupError)}<br/><button class="btn ghost" onclick="retryGroups()" style="margin-top:10px;padding:6px 14px">重试</button></div>`;
 }

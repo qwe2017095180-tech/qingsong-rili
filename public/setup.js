@@ -12,6 +12,7 @@ const setupState = {
   wechatChecking: false,
   wechatTestedOk: false,
   wechatTestError: '',
+  wechatNeedsFda: false,
   wechatGroupCount: 0,
   wechatFriendCount: 0,
   wechatAutoTestedOnce: false,
@@ -116,7 +117,7 @@ function setOnboardingLock(locked) {
   if ($('skipSetupBtn')) $('skipSetupBtn').hidden = setupState.mandatory;
 }
 
-function diagRowHtml({ status = 'warn', title, desc }) {
+function diagRowHtml({ status = 'warn', title, desc, actionsHtml = '' }) {
   const icon = status === 'ok' ? '✓' : status === 'err' ? '✕' : status === 'checking' ? '…' : '!';
   return `
     <div class="diag-row ${status}">
@@ -124,6 +125,7 @@ function diagRowHtml({ status = 'warn', title, desc }) {
       <div class="diag-body">
         <div class="diag-title">${esc(title)}</div>
         <div class="diag-desc">${esc(desc)}</div>
+        ${actionsHtml ? `<div class="top-actions" style="margin-top:8px">${actionsHtml}</div>` : ''}
       </div>
     </div>
   `;
@@ -136,7 +138,8 @@ function currentAiPayloadSignature() {
 }
 
 function isStep1Passed() {
-  return Boolean(setupState.wechatTestedOk);
+  return setupState.wechatTestedOk && !setupState.wechatNeedsFda
+    && setupState.diagnostics?.wechat?.checks?.diskAccess !== false;
 }
 
 function isStep2ConfigComplete() {
@@ -203,14 +206,18 @@ function renderWechatDiagnostics() {
     return;
   }
   const c = wx.checks || {};
+  const needsFullDiskAccess = c.diskAccess === false || setupState.wechatNeedsFda;
+  const wechatPassed = isStep1Passed();
   const liveStatus = setupState.wechatChecking
     ? 'checking'
-    : (setupState.wechatTestedOk ? 'ok' : (setupState.wechatTestError ? 'err' : 'warn'));
+    : (wechatPassed ? 'ok' : (needsFullDiskAccess || setupState.wechatTestError ? 'err' : 'warn'));
   const liveDesc = setupState.wechatChecking
     ? '正在实测读取本地微信会话列表…'
-    : (setupState.wechatTestedOk
+    : (wechatPassed
       ? `实测通过！已读取到 ${setupState.wechatGroupCount} 个群聊、${setupState.wechatFriendCount} 位好友`
-      : (setupState.wechatTestError || '尚未通过实测读取，请点击右上角「实测读取微信」验证'));
+      : (needsFullDiskAccess
+        ? '完成权限设置后，请点击「实测读取微信」。'
+        : (setupState.wechatTestError || '尚未通过实测读取，请点击右上角「实测读取微信」验证')));
 
   const rows = [
     {
@@ -236,6 +243,15 @@ function renderWechatDiagnostics() {
       desc: liveDesc,
     },
   ];
+  if (wx.platform === 'darwin') {
+    const notFound = wx.wechatAccess?.status === 'not_found';
+    rows.unshift({
+      status: needsFullDiskAccess ? 'err' : (notFound ? 'warn' : 'ok'),
+      title: 'macOS 微信容器读取权限',
+      desc: needsFullDiskAccess ? MAC_FDA_GUIDANCE : (notFound ? '尚未找到微信数据库目录' : '微信容器读取正常'),
+      actionsHtml: needsFullDiskAccess ? macFdaButtonsHtml() : '',
+    });
+  }
   list.innerHTML = rows.map(diagRowHtml).join('');
 
   switchWechatOs(wx.isWindows ? 'win' : 'mac');
@@ -243,7 +259,7 @@ function renderWechatDiagnostics() {
 }
 
 async function runWechatTest({ quiet = false } = {}) {
-  if (setupState.wechatChecking) return setupState.wechatTestedOk;
+  if (setupState.wechatChecking) return isStep1Passed();
   const btn = $('testWechatBtn');
   setupState.wechatChecking = true;
   setupState.wechatTestError = '';
@@ -254,7 +270,8 @@ async function runWechatTest({ quiet = false } = {}) {
 
   try {
     const res = await api('/api/setup/test-wechat', { method: 'POST', body: '{}' });
-    if (res.wechat && setupState.diagnostics) setupState.diagnostics.wechat = res.wechat;
+    if (res.wechat) setupState.diagnostics = { ...setupState.diagnostics, wechat: res.wechat };
+    setupState.wechatNeedsFda = res.needsFullDiskAccess === true;
     if (res.ok && (res.total > 0 || (Array.isArray(res.chats) && res.chats.length > 0))) {
       setupState.wechatTestedOk = true;
       setupState.wechatTestError = '';
@@ -262,6 +279,8 @@ async function runWechatTest({ quiet = false } = {}) {
       setupState.wechatFriendCount = res.friendCount || 0;
       if (Array.isArray(res.chats) && res.chats.length) {
         app.groupCache = res.chats;
+        app.groupError = null;
+        app.groupNeedsFda = false;
         setupState.groupLoadError = '';
       }
       setWechatFeedback(`✓ 检测通过！已成功读取 ${res.groupCount} 个微信群聊、${res.friendCount} 位好友，可点击「下一步」。`, 'ok');
@@ -272,7 +291,12 @@ async function runWechatTest({ quiet = false } = {}) {
       ? '读取到了空的会话列表，请确认电脑版微信已登录并有聊天记录后重试'
       : (res.error || '读取微信失败，请按下方 AI 助手一键配置或手动步骤排查');
     setupState.wechatTestError = msg;
-    setWechatFeedback(msg, 'err');
+    if (setupState.wechatNeedsFda) {
+      app.groupCache = [];
+      app.groupError = msg;
+      app.groupNeedsFda = true;
+    }
+    setWechatFeedback(setupState.wechatNeedsFda ? '' : msg, 'err');
     return false;
   } catch (err) {
     setupState.wechatTestedOk = false;
@@ -651,6 +675,7 @@ function renderWizardGroupPicker() {
       if (res.ok === false) throw new Error(res.error || '读取失败');
       app.groupCache = Array.isArray(res.chats) ? res.chats : [];
       app.groupError = null;
+      app.groupNeedsFda = false;
       if (app.groupCache.length) {
         setupState.wechatTestedOk = true;
         setupState.wechatGroupCount = app.groupCache.filter((c) => c.isGroup).length;
@@ -706,7 +731,10 @@ async function loadWizardGroups() {
   }
   try {
     const res = await api('/api/groups', { method: 'POST' });
+    if (res.ok === false) throw new Error(res.error || '读取失败');
     app.groupCache = Array.isArray(res.chats) ? res.chats : [];
+    app.groupError = null;
+    app.groupNeedsFda = false;
     setupState.groupLoadError = '';
     const box = $('wizardGrpList');
     if (box) box.innerHTML = wizardGroupListHtml();

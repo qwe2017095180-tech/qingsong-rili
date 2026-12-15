@@ -16,7 +16,7 @@ import {
   prepareFunTranscript,
   summarizeFunWithModel,
 } from '../lib/fun-summary.mjs';
-import { wechatDiagnostics } from '../lib/wechat.mjs';
+import { checkMacWechatAccess, wechatDiagnostics } from '../lib/wechat.mjs';
 import { detectLocalAgents, cleanLaunchEnv } from '../lib/agents.mjs';
 
 test('defaults to DeepSeek and triggers onboarding when unconfigured', () => {
@@ -195,10 +195,86 @@ test('summarizeFunWithModel generates structured natural group summary via DeepS
   assert.equal(emptyRes.messageCount, 0);
 });
 
-test('wechatDiagnostics reports structured checks without exposing key contents', () => {
+const macHomeDir = path.join(path.sep, 'test-home');
+const macWechatDocs = path.join(macHomeDir, 'Library/Containers/com.tencent.xinWeChat/Data/Documents');
+const macWechatDir = path.join(macWechatDocs, 'xwechat_files');
+const macWechatAccount = path.join(macWechatDir, 'wxid_test');
+
+for (const { name, reads, status, errorCode } of [
+  {
+    name: 'detects EPERM on the macOS data directory',
+    reads: [[macWechatDir, 'EPERM']],
+    status: 'permission_denied',
+    errorCode: 'EPERM',
+  },
+  {
+    name: 'detects EACCES on the macOS parent directory after ENOENT',
+    reads: [[macWechatDir, 'ENOENT'], [macWechatDocs, 'EACCES']],
+    status: 'permission_denied',
+    errorCode: 'EACCES',
+  },
+  {
+    name: 'reports a missing macOS data directory',
+    reads: [[macWechatDir, 'ENOENT'], [macWechatDocs, 'ENOENT']],
+    status: 'not_found',
+  },
+  {
+    name: 'detects a permissions error when reading a macOS account directory',
+    reads: [[macWechatDir, ['wxid_test']], [macWechatAccount, 'EACCES']],
+    status: 'permission_denied',
+    errorCode: 'EACCES',
+  },
+  {
+    name: 'reports a readable macOS account with no db_storage',
+    reads: [[macWechatDir, ['wxid_test']], [macWechatAccount, []]],
+    status: 'not_found',
+  },
+  {
+    name: 'finds db_storage in a readable macOS account directory',
+    reads: [[macWechatDir, ['wxid_test']], [macWechatAccount, ['db_storage']]],
+    status: 'ok',
+  },
+]) {
+  test(`checkMacWechatAccess ${name}`, () => {
+    const results = new Map(reads);
+    const probed = [];
+    const fsImpl = {
+      readdirSync(dir) {
+        probed.push(dir);
+        const result = results.get(dir);
+        if (Array.isArray(result)) return result;
+        throw Object.assign(new Error(result), { code: result });
+      },
+    };
+    assert.deepEqual(checkMacWechatAccess({ platform: 'darwin', homeDir: macHomeDir, fsImpl }), {
+      status,
+      needsFullDiskAccess: status === 'permission_denied',
+      path: macWechatDir,
+      ...(errorCode ? { errorCode } : {}),
+    });
+    assert.deepEqual(probed, [...results.keys()]);
+  });
+}
+
+test('checkMacWechatAccess skips directory probes on Windows', () => {
+  const fsImpl = { readdirSync: () => assert.fail('Windows must skip the directory probe') };
+  assert.deepEqual(checkMacWechatAccess({ platform: 'win32', fsImpl }), {
+    status: 'ok', needsFullDiskAccess: false, path: '',
+  });
+});
+
+test('wechatDiagnostics reports structured checks without exposing key contents', (t) => {
+  const isMac = process.platform === 'darwin';
+  if (isMac) {
+    t.mock.method(fs, 'readdirSync', () => {
+      throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' });
+    });
+  }
   const diag = wechatDiagnostics();
   assert.equal(typeof diag.ready, 'boolean');
   assert.equal(typeof diag.skillDir, 'string');
+  assert.equal(diag.checks.diskAccess, !isMac);
+  assert.equal(diag.wechatAccess.status, isMac ? 'permission_denied' : 'ok');
   assert.equal(typeof diag.checks.pythonVenv, 'boolean');
   assert.equal(typeof diag.checks.keyFile, 'boolean');
   assert.equal(typeof diag.checks.queryScript, 'boolean');
