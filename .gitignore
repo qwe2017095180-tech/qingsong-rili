@@ -7,6 +7,7 @@ vendor/wechat-decrypt/per_db_keys.json
 vendor/wechat-decrypt/all_keys.json
 vendor/wechat-decrypt/decrypted/
 vendor/wechat-decrypt/.venv/
+vendor/wechat-decrypt/python-embed/
 vendor/wechat-decrypt/__pycache__/
 *.key
 *.pem

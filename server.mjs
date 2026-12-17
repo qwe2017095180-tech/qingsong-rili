@@ -7,15 +7,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { store, cryptoId, norm, textSim } from './lib/store.mjs';
-import { listChats, readChat, messagesToText, wechatReady, wechatDiagnostics, syncWechatWindows } from './lib/wechat.mjs';
+import { store, DATA_DIR, cryptoId, titlesMatch } from './lib/store.mjs';
+import { listChats, readChat, messagesToText, splitMessageBatch, wechatReady, wechatDiagnostics, syncWechatWindows } from './lib/wechat.mjs';
 import { organizeWithModel, backendStatus, checkBackend, workbuddyCli, isWindowsNodeScript } from './lib/workbuddy-model.mjs';
+import { ModelOutputLengthError } from './lib/model-openai.mjs';
 import { summarizeFunWithModel } from './lib/fun-summary.mjs';
 import { activeProviderId, getProvider, isValidProviderId } from './lib/providers.mjs';
 import { pending, recent, complete } from './lib/queue.mjs';
-import { initBridge, bridgeInfo, setBridgeEnabled, resetToken, createAgendaNotices } from './lib/bridge.mjs';
+import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices } from './lib/bridge.mjs';
 import { createUpdater, normalizeMirrorPrefix } from './lib/update.mjs';
 import { detectLocalAgents, cleanLaunchEnv, launchLocalAgent } from './lib/agents.mjs';
+import { getExtractStrengthProfile, normalizeExtractStrength } from './lib/extract-strength.mjs';
+import { normalizeThemeColor } from './lib/theme-color.mjs';
+import { dayKey, normalizeScheduleDays, normalizeScheduleTimes, seedElapsedSlotsForAddedTimes,
+  evaluatePhoneSchedule, evaluateSchedule, dueSlots, recentSlots, scheduleFailure } from './lib/scheduler.mjs';
+import { buildPhoneDigestNotification, buildPhoneNotification, normalizeReminderMinutes, collectDueDeadlineReminders, buildNewNoticesNotification,
+  buildOrganizeErrorNotification, shouldNotifyNew, enqueueReminder, pruneReminders } from './lib/reminders.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, 'public');
@@ -35,9 +42,6 @@ const state = {
 
 const PORT_START = Number(process.env.PORT) || 7788;
 
-function dayKey(d) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
 
 function readVersion() {
   try {
@@ -71,21 +75,31 @@ function finishRun(run) {
   store.reloadRuns();
   store.runs.unshift(run);
   store.saveRuns();
+  store.reloadSettings();
   store.settings.lastRunAt = run.at;
   store.settings.lastRunDate = dayKey(new Date(run.at));
   store.saveSettings();
   state.lastRunAt = run.at;
+  if (run.type === 'manual' && state.running) return;
   state.lastResult = run;
   state.running = false;
   state.phase = '';
   if (run.error) state.error = run.error;
 }
 
+function dismissedTitles() {
+  try {
+    const list = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'dismissed.json'), 'utf8'));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
 /** 并发读多个来源的消息（SQLCipher 只读，互不干扰） */
-async function readGroupChats(groups, hours, onProgress) {
+async function readGroupChats(groups, hours, onProgress, { limit = Number(store.settings.limitPerGroup) || 400 } = {}) {
   const days = Math.max(1, Math.ceil(hours / 24));
   const sinceMs = Date.now() - hours * 3600 * 1000;
-  const limit = Number(store.settings.limitPerGroup) || 400;
   const results = new Array(groups.length);
   const queue = groups.map((g, i) => ({ g, i }));
   let done = 0;
@@ -110,23 +124,44 @@ async function readGroupChats(groups, hours, onProgress) {
 }
 
 // ── 通知整理：同步跑完 ────────────────────────────────────
-async function runOrganize({ trigger = 'manual' } = {}) {
+function notifyPhone(trigger, added = []) {
+  if (added.length && store.settings.bridgePushOnNewNotices) {
+    void pushSnapshotToPhone({ push: buildPhoneNotification(added, 'new_notices', trigger) });
+  } else if (trigger === 'remote') {
+    void pushSnapshotToPhone({ push: { trigger, kind: 'organize_done', title: '整理完成',
+      body: added.length ? '日程已更新' : '整理完成，暂无新日程' } });
+  }
+}
+
+function remoteOrganize({ extractStrength } = {}) {
+  if (state.running) return { ok: false, started: false, message: '正在整理中' };
+  void runOrganize({ trigger: 'remote', strength: extractStrength });
+  return { ok: state.running, started: state.running, message: state.running ? '已开始整理，完成后将自动推送到手机' : state.error };
+}
+
+async function runOrganize({ trigger = 'manual', plan = null, strength } = {}) {
   if (state.running) return;
-  const groups = store.settings.groups || [];
+  store.reloadAll();
+  const settings = store.settings;
+  const groups = settings.groups || [];
   if (!groups.length) {
     state.error = '还没有选择要整理的群，先去「设置」里勾选。';
     return;
   }
-  const b = backendStatus(store.settings);
+  const b = backendStatus(settings);
   if (!b.ready) {
     state.error = `还没有配置整理渠道（当前为 ${b.providerName}），请先填入 API Key 或完成账号登录。`;
     return;
   }
   state.running = true;
+  publishStatus();
   state.phase = '准备读取微信消息…';
   state.error = null;
   const runId = cryptoId();
   const startedAt = Date.now();
+  const extractStrength = strength ? normalizeExtractStrength(strength) : settings.extractStrength;
+  const profile = getExtractStrengthProfile(extractStrength);
+  const run = { runId, trigger, extractStrength, groups: groups.length };
   state.startedAt = startedAt;
 
   try {
@@ -134,58 +169,87 @@ async function runOrganize({ trigger = 'manual' } = {}) {
       state.phase = '正在同步本地微信数据库…';
       await syncWechatWindows({ coreOnly: true });
     }
-    const hours = Number(store.settings.lookbackHours) || 24;
+    const hours = Number(settings.lookbackHours) || 24;
+    const limit = Math.max(Number(settings.limitPerGroup) || 400, profile.minLimitPerGroup);
     state.phase = `读取微信消息… (0/${groups.length})`;
     const chats = await readGroupChats(groups, hours, (d, n) => {
       state.phase = `读取微信消息… (${d}/${n})`;
-    });
+    }, { limit });
     const totalMsgs = chats.reduce((s, c) => s + c.messages.length, 0);
     const failedGroups = chats.filter((c) => c.error).length;
+    if (failedGroups === chats.length) throw new Error(chats[0].error);
 
     if (!totalMsgs) {
-      finishRun({ runId, trigger, totalMsgs: 0, items: 0, added: 0, updated: 0, engine: 'none', note: '这段时间没有新消息', groups: groups.length });
+      finishRun({ ...run, totalMsgs: 0, items: 0, added: 0, updated: 0, engine: 'none', note: '这段时间没有新消息', failedGroups });
+      recordSuccess(trigger, plan);
+      notifyPhone(trigger);
       return;
     }
 
-    state.phase = `正在由 ${b.providerName} 整理…`;
-    // 按群数平分 60000 字符预算：否则前面的群吃满额度，
-    // 后面的群会被 buildPrompt 的 slice 静默截掉，用户完全看不出来。
-    const activeChats = chats.filter((c) => c.messages.length);
-    const perGroup = Math.max(1500, Math.floor(60000 / Math.max(1, activeChats.length)));
-    const packed = messagesToText(activeChats, { maxCharsPerGroup: Math.min(12000, perGroup) });
-    let dismissed = [];
-    try {
-      dismissed = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'dismissed.json'), 'utf8'));
-    } catch {}
+    const packed = messagesToText(chats, { extractStrength });
+    const batches = packed.batches.map((chatText) => ({ chatText, splitsLeft: 2 }));
+    const dismissed = dismissedTitles();
     const existingTitles = store.notices.map((n) => n.title);
-    const items = await organizeWithModel({
-      chatText: packed.text,
-      hours,
-      existingTitles,
-      dismissed,
-      termStart: store.settings.termStart,
-      now: new Date(),
-      settings: store.settings,
-    });
-    // 这里只做「别把用户删过/已有事项再建一次」的保护，不参与整理判断
-    const seen = [...existingTitles, ...dismissed].map(String);
-    const fresh = items.filter(
-      (it) => !seen.some((t) => norm(t) === norm(it.title) || textSim(t, it.title) >= 0.72)
-    );
+    const now = new Date();
+    const items = [];
+    for (let i = 0; i < batches.length; ) {
+      const { chatText, splitsLeft } = batches[i];
+      state.phase = `正在由 ${b.providerName} 整理（${profile.label}）…${batches.length > 1 ? ` (${i + 1}/${batches.length} 批)` : ''}`;
+      try {
+        items.push(...await organizeWithModel({
+          chatText, hours, existingTitles, dismissed,
+          termStart: settings.termStart,
+          now, settings, extractStrength,
+        }));
+        i++;
+      } catch (error) {
+        if (!(error instanceof ModelOutputLengthError) || !splitsLeft) throw error;
+        const parts = splitMessageBatch(chatText);
+        if (!parts) throw error;
+        batches.splice(i, 1, ...parts.map((text) => ({ chatText: text, splitsLeft: splitsLeft - 1 })));
+      }
+    }
+    store.reloadNotices();
+    const seen = [...store.notices.map((n) => n.title), ...dismissedTitles()];
+    const { titleSimThreshold } = profile;
+    const fresh = [];
+    for (const item of items) {
+      if (seen.some((title) => titlesMatch(title, item.title, titleSimThreshold))) continue;
+      const duplicate = fresh.find((other) => titlesMatch(other.title, item.title, titleSimThreshold));
+      if (!duplicate) fresh.push(item);
+      else {
+        if (item.detail.length > duplicate.detail.length) duplicate.detail = item.detail;
+        duplicate.deadline ||= item.deadline;
+        duplicate.action ||= item.action;
+      }
+    }
     state.phase = '保存结果…';
-    const { added, updated } = fresh.length
-      ? store.upsertNotices(fresh, { runId })
+    const { added, updated, addedNotices = [] } = fresh.length
+      ? store.upsertNotices(fresh, { runId, titleSimThreshold })
       : { added: 0, updated: 0 };
+    const note = [
+      fresh.length ? '' : '这段时间没有可整理的新通知',
+      packed.overBudget ? `${packed.overBudget} 条消息超出本档输入预算` : '',
+    ].filter(Boolean).join(' · ');
     finishRun({
-      runId, trigger, totalMsgs, items: fresh.length, added, updated,
+      ...run, totalMsgs, items: fresh.length, added, updated,
       engine: b.provider,
-      note: fresh.length ? null : '这段时间没有可整理的新通知',
-      groups: groups.length, failedGroups,
+      note: note || null,
+      batches: batches.length, failedGroups,
       durationMs: Date.now() - startedAt,
     });
+    recordSuccess(trigger, plan);
+    notifyPhone(trigger, addedNotices);
+    if (shouldNotifyNew(store.settings, trigger, desktopStatus())) {
+      queueNotification(buildNewNoticesNotification({ addedNotices, trigger }));
+    }
   } catch (e) {
     state.error = e.message;
-    finishRun({ runId, trigger, totalMsgs: 0, items: 0, added: 0, updated: 0, engine: 'error', error: e.message });
+    finishRun({ ...run, totalMsgs: 0, items: 0, added: 0, updated: 0, engine: 'error', error: e.message });
+    if (plan) recordFailure(plan, e.message);
+  } finally {
+    state.running = false;
+    scheduleTick(0);
   }
 }
 
@@ -271,24 +335,159 @@ function purgeArchived() {
   }
 }
 
-function tick() {
-  purgeArchived();
-  if (state.running) return;
-  const s = store.settings;
-  const now = new Date();
-  const wd = now.getDay();
-  if (s.days === 'weekday' && (wd === 0 || wd === 6)) return;
-  if (!(s.groups || []).length) return;
-  const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const today = dayKey(now);
-  const slots = Array.isArray(s.lastRunSlots) ? s.lastRunSlots : [];
-  const dueTime = (s.times || []).find((t) => hhmm >= t && !slots.includes(`${today}T${t}`));
-  if (dueTime) {
-    const keepFrom = dayKey(new Date(now.getTime() - 3 * 86400_000));
-    s.lastRunSlots = [...slots.filter((x) => x.slice(0, 10) >= keepFrom), `${today}T${dueTime}`];
+const startupAt = Date.now();
+let wakeAt = 0;
+let lastTickWallMs = startupAt;
+let tickTimer;
+const streams = new Set();
+let desktop = {};
+let desktopLastSeen = 0;
+const persisted = store.scheduler;
+if (!persisted.lastSuccessAt) {
+  const last = store.runs.find(r => !r.error && !['paste', 'fun'].includes(r.trigger) && r.type !== 'manual' && r.at);
+  if (last) {
+    persisted.lastSuccessAt = last.at;
+    persisted.lastTrigger = last.trigger || 'manual';
+    store.saveScheduler();
+  }
+}
+
+function desktopStatus() {
+  return { ...desktop, connected: desktopLastSeen > 0 && Date.now() - desktopLastSeen <= 45_000 };
+}
+
+function prefs() {
+  const { autoLaunch, silentLaunch, closeToTray } = store.settings;
+  return { autoLaunch, silentLaunch, closeToTray, autoLaunchRevision: store.settings.autoLaunchRevision || 0 };
+}
+
+function frame(event, data) {
+  return 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
+}
+
+function broadcast(event, data) {
+  const message = frame(event, data);
+  for (const stream of [...streams]) {
+    try { stream.write(message); } catch { streams.delete(stream); }
+  }
+}
+
+function queueNotification(notification) {
+  const item = enqueueReminder(store.reminders, notification, Date.now());
+  if (item) {
+    store.saveReminders();
+    broadcast('notification', item);
+  }
+  return item;
+}
+
+function checkReminders(nowMs) {
+  const reminders = store.reminders;
+  const n = reminders.queue.length;
+  const seen = Object.keys(reminders.seen).length;
+  pruneReminders(reminders, nowMs);
+  const items = collectDueDeadlineReminders({ notices: store.notices, settings: store.settings, reminderState: reminders, nowMs })
+    .map(note => enqueueReminder(reminders, note, nowMs)).filter(Boolean);
+  if (items.length || reminders.queue.length !== n || Object.keys(reminders.seen).length !== seen) store.saveReminders();
+  for (const item of items) broadcast('notification', item);
+}
+
+function decision(nowMs = Date.now()) {
+  return evaluateSchedule({ ...store.settings, ...persisted, backendReady: backendStatus(store.settings).ready,
+    running: state.running, nowMs, startupAt, wakeAt });
+}
+
+function schedulerStatus(result = decision()) {
+  const { enabled, status, nextRunAt, nextSlot, pendingRetry, inGraceUntil } = result;
+  const { lastTrigger, lastSuccessAt, lastScheduledError, lastScheduledErrorAt } = persisted;
+  return { enabled, status, nextRunAt, nextSlot, pendingRetry, inGraceUntil, lastTrigger, lastSuccessAt, lastScheduledError, lastScheduledErrorAt };
+}
+
+function publishStatus(result) {
+  if (streams.size) broadcast('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus(result) });
+}
+
+function saveCoverage(keys, nowMs) {
+  persisted.coveredSlots = recentSlots([...store.settings.lastRunSlots, ...persisted.coveredSlots, ...keys], nowMs);
+  store.saveScheduler();
+  if (JSON.stringify(store.settings.lastRunSlots) !== JSON.stringify(persisted.coveredSlots)) {
+    store.settings.lastRunSlots = persisted.coveredSlots;
     store.saveSettings();
-    console.log(`[调度] ${today} ${hhmm} 开始自动整理`);
-    runOrganize({ trigger: 'auto' });
+  }
+}
+
+function recordSuccess(trigger, plan) {
+  const nowMs = Date.now();
+  const retryKeys = persisted.pendingRetry?.slotKeys || [];
+  Object.assign(persisted, { lastSuccessAt: nowMs, lastTrigger: trigger, lastScheduledError: null,
+    lastScheduledErrorAt: null, pendingRetry: null });
+  saveCoverage([...retryKeys, ...(plan?.slotKeys || []), ...dueSlots(store.settings, nowMs)], nowMs);
+}
+
+function recordFailure(plan, error) {
+  const nowMs = Date.now();
+  const { retryable, pendingRetry } = scheduleFailure(plan, error, nowMs);
+  Object.assign(persisted, { lastTrigger: plan.trigger, lastScheduledError: error, lastScheduledErrorAt: nowMs, pendingRetry });
+  saveCoverage(pendingRetry ? [] : plan.slotKeys, nowMs);
+  if (!pendingRetry && store.settings.notifyOnOrganizeError) {
+    queueNotification(buildOrganizeErrorNotification({ ...plan, slotKey: plan.primarySlot, error, retryable }));
+  }
+}
+
+function scheduleTick(delay) {
+  clearTimeout(tickTimer);
+  tickTimer = setTimeout(tick, delay);
+}
+
+let sendingDigest = false;
+function phoneSchedule(nowMs = Date.now()) {
+  return evaluatePhoneSchedule(store.settings, persisted, { nowMs, startupAt, wakeAt, running: sendingDigest });
+}
+
+async function sendDigest() {
+  store.reloadNotices();
+  const push = buildPhoneDigestNotification(store.notices);
+  return { ...await pushSnapshotToPhone({ push, immediate: true }), silent: !push };
+}
+
+async function runDigest(plan) {
+  sendingDigest = true;
+  try {
+    const sent = await sendDigest();
+    persisted.phoneRetry = sent.ok ? null : scheduleFailure(plan, sent.error, Date.now()).pendingRetry;
+    if (!persisted.phoneRetry) {
+      persisted.phonePushSlots = recentSlots([...persisted.phonePushSlots, ...plan.slotKeys], Date.now());
+    }
+    store.saveScheduler();
+  } finally {
+    sendingDigest = false;
+    scheduleTick(0);
+  }
+}
+
+function tick() {
+  const nowMs = Date.now();
+  if (nowMs - lastTickWallMs > 90_000) { wakeAt = nowMs; reconnectAndPoll(); }
+  lastTickWallMs = nowMs;
+  try {
+    store.reloadSettings();
+    purgeArchived();
+    checkReminders(nowMs);
+    const result = decision(nowMs);
+    if (persisted.pendingRetry !== result.pendingRetry || JSON.stringify(result.coveredSlots) !== JSON.stringify(persisted.coveredSlots)
+      || JSON.stringify(result.coveredSlots) !== JSON.stringify(store.settings.lastRunSlots)) {
+      persisted.pendingRetry = result.pendingRetry;
+      saveCoverage(result.coveredSlots, nowMs);
+    }
+    publishStatus(result);
+    const phone = phoneSchedule(nowMs);
+    if (phone.plan) runDigest(phone.plan).catch(console.error);
+    const delay = Math.min(30000, ...[result.nextWakeAt, phone.nextWakeAt].filter(at => at > nowMs).map(at => at - nowMs));
+    scheduleTick(delay);
+    if (result.plan) runOrganize({ trigger: result.plan.trigger, plan: result.plan }).catch(console.error);
+  } catch (error) {
+    console.error('[调度]', error.message);
+    scheduleTick(30_000);
   }
 }
 
@@ -340,10 +539,68 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   try {
+    // Settings can configure a login item. Accept browser requests to these APIs only from this origin.
+    if (p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
+      const hosts = ['127.0.0.1', 'localhost'].map(host => host + ':' + req.socket.localPort);
+      if (!hosts.includes(req.headers.host) || (req.headers.origin && !hosts.includes(req.headers.origin.replace(/^http:\/\//, '')))
+        || (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json') && req.headers.origin)) {
+        return send(res, 403, { ok: false, error: '请从轻松日程中操作' });
+      }
+    }
+    if (p === '/api/desktop/stream' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      streams.add(res);
+      res.write(frame('hello', { ok: true }) + frame('prefs', prefs()) + frame('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus() }));
+      const heartbeat = setInterval(() => {
+        try { res.write(': heartbeat\n\n'); } catch { streams.delete(res); clearInterval(heartbeat); }
+      }, 15_000);
+      res.on('close', () => { streams.delete(res); clearInterval(heartbeat); });
+      return;
+    }
+    if (p === '/api/desktop/prefs' && req.method === 'GET') return send(res, 200, prefs());
+    if (p === '/api/desktop/hello' && req.method === 'POST') {
+      const body = await readBody(req);
+      for (const key of ['isPackaged', 'autoLaunchSupported', 'traySupported', 'notificationSupported', 'launchedSilently',
+        'autoLaunchApplied', 'windowVisible', 'windowFocused']) {
+        if (typeof body[key] === 'boolean') desktop[key] = body[key];
+      }
+      for (const key of ['platform', 'autoLaunchError', 'lastNotifyError']) {
+        if (typeof body[key] === 'string' || body[key] === null) desktop[key] = body[key]?.slice(0, 500) || null;
+      }
+      desktopLastSeen = Date.now();
+      return send(res, 200, { ok: true, desktop: desktopStatus() });
+    }
+    if (p === '/api/scheduler/wake' && req.method === 'POST') {
+      wakeAt = Date.now();
+      reconnectAndPoll();
+      tick();
+      return send(res, 200, { ok: true, scheduler: schedulerStatus() });
+    }
+    if (p === '/api/notifications/pending' && req.method === 'GET') {
+      const after = Number(url.searchParams.get('after')) || 0;
+      return send(res, 200, { notifications: store.reminders.queue.filter(n => n.seq > after && n.expiresAt > Date.now()) });
+    }
+    if (p === '/api/notifications/ack' && req.method === 'POST') {
+      const body = await readBody(req);
+      const ids = new Set(Array.isArray(body.ids) ? body.ids : [body.id]);
+      const length = store.reminders.queue.length;
+      store.reminders.queue = store.reminders.queue.filter(n => !ids.has(n.id));
+      if (length !== store.reminders.queue.length) store.saveReminders();
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/notifications/test' && req.method === 'POST') {
+      const note = { title: '轻松日程 · 测试提醒', body: '桌面提醒已接通，点击可打开轻松日程。', payload: { kind: 'notices', tab: 'notices' } };
+      const connected = desktopStatus().connected;
+      return send(res, 200, { ok: true, deliveredTo: connected ? 'desktop' : 'browser', notification: connected ? queueNotification(note) : note,
+        hint: connected ? '测试提醒已发送到桌面。' : '可允许浏览器通知来接收测试提醒。' });
+    }
     if (p === '/api/state' && req.method === 'GET') {
       store.reloadAll();
       return send(res, 200, {
         settings: store.settings,
+        bridge: { enabled: store.settings.bridgeEnabled, relayStatus: relayStatus(), relayEnabled: store.settings.bridgeRelayEnabled },
+        scheduler: schedulerStatus(),
+        desktop: desktopStatus(),
         notices: store.notices,
         runs: store.runs.slice(0, 20),
         state: {
@@ -414,13 +671,21 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/settings' && req.method === 'POST') {
-      store.reloadSettings();
       const body = await readBody(req);
+      store.reloadSettings();
       const s = store.settings;
-      if (Array.isArray(body.times)) {
-        s.times = body.times.map((t) => String(t).trim()).filter((t) => /^\d{2}:\d{2}$/.test(t)).sort();
+      const prev = structuredClone(s);
+      for (const key of ['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices', 'notifyOnOrganizeError', 'notifyBeforeDeadline']) {
+        if (typeof body[key] === 'boolean') s[key] = body[key];
       }
-      if (body.days === 'daily' || body.days === 'weekday') s.days = body.days;
+      if (prev.autoLaunch !== s.autoLaunch || (s.autoLaunch && prev.silentLaunch !== s.silentLaunch)) s.autoLaunchRevision = Date.now();
+      if (Array.isArray(body.deadlineReminderMinutes)) s.deadlineReminderMinutes = normalizeReminderMinutes(body.deadlineReminderMinutes);
+      if (Object.hasOwn(body, 'extractStrength')) s.extractStrength = normalizeExtractStrength(body.extractStrength);
+      if (Object.hasOwn(body, 'themeColor')) s.themeColor = normalizeThemeColor(body.themeColor);
+      if (Array.isArray(body.times)) {
+        s.times = normalizeScheduleTimes(body.times);
+      }
+      if (Object.hasOwn(body, 'days')) s.days = normalizeScheduleDays(body.days);
       if (Array.isArray(body.groups)) {
         s.groups = body.groups.filter((g) => g && g.wxid)
           .map((g) => ({ wxid: String(g.wxid), name: String(g.name || g.display || g.wxid) }));
@@ -474,7 +739,19 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.updateMirror === 'string') {
         s.updateMirror = normalizeMirrorPrefix(body.updateMirror.slice(0, 200));
       }
+      const nowMs = Date.now();
+      const seeded = seedElapsedSlotsForAddedTimes({ prevTimes: prev.times, prevDays: prev.days, nextTimes: s.times,
+        nextDays: s.days, nowMs, existingSlots: s.lastRunSlots });
+      s.lastRunSlots = seeded;
       store.saveSettings();
+      if (persisted.pendingRetry && ['groups', 'aiProvider', 'organizeBackend', 'apiKey', 'apiModel', 'apiBaseUrl', 'providerProfiles']
+        .some(k => JSON.stringify(s[k]) !== JSON.stringify(prev[k]))) {
+        persisted.pendingRetry.lastError = null;
+        persisted.pendingRetry.nextRetryAt = nowMs;
+      }
+      saveCoverage(seeded, nowMs);
+      broadcast('prefs', prefs());
+      scheduleTick(0);
       return send(res, 200, { ok: true, settings: s, env: backendStatus(s) });
     }
 
@@ -716,25 +993,26 @@ const server = http.createServer(async (req, res) => {
       if (text.length > 20000) return send(res, 400, { ok: false, error: '内容太长（上限 2 万字）' });
       const source = String(body.source || '').trim().slice(0, 80) || '手动添加';
       const now = new Date();
-      let dismissed = [];
-      try { dismissed = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'dismissed.json'), 'utf8')); } catch {}
+      store.reloadSettings();
+      const settings = store.settings;
+      const extractStrength = settings.extractStrength;
+      const { titleSimThreshold } = getExtractStrengthProfile(extractStrength);
       try {
         const items = await organizeWithModel({
           chatText: `[${now.toLocaleString('zh-CN')}] ${text}`,
           hours: 0,
-          existingTitles: store.notices.map((n) => n.title),
-          dismissed,
-          termStart: store.settings.termStart,
-          now, todo: true, settings: store.settings,
+          termStart: settings.termStart,
+          now, todo: true, settings, extractStrength,
         });
         const todos = items.map((x) => ({ ...x, status: 'todo', group: x.group || source }));
         if (!todos.length) {
           return send(res, 200, { ok: true, added: 0, updated: 0, items: 0, note: '这段内容里没有要做的具体事项' });
         }
-        const { added, updated } = store.upsertNotices(todos, { runId: 'paste-' + cryptoId() });
-        const b = backendStatus(store.settings);
+        const runId = 'paste-' + cryptoId();
+        const { added, updated } = store.upsertNotices(todos, { runId, titleSimThreshold });
+        const b = backendStatus(settings);
         finishRun({
-          runId: 'paste-' + cryptoId(), trigger: 'paste', type: 'manual',
+          runId, trigger: 'paste', type: 'manual', extractStrength,
           totalMsgs: 1, items: todos.length, added, updated,
           engine: b.provider, groups: 1, durationMs: 0,
         });
@@ -821,7 +1099,7 @@ const server = http.createServer(async (req, res) => {
       store.saveNotices();
       // 记下被删的标题，后续自动整理不再把它们加回来
       try {
-        const file = path.join(__dirname, 'data', 'dismissed.json');
+        const file = path.join(DATA_DIR, 'dismissed.json');
         let list = [];
         try { list = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
         list = [...new Set([...list, ...removedNotices.map((n) => String(n.title))])].slice(-500);
@@ -833,7 +1111,24 @@ const server = http.createServer(async (req, res) => {
 
     // iBetter 连接（只在本机 127.0.0.1 页面服务上可调，用于 bridge.html 配对页）
     if (p === '/api/bridge/info' && req.method === 'GET') {
-      return send(res, 200, { ok: true, ...bridgeInfo() });
+      return send(res, 200, { ok: true, ...bridgeInfo(), themeColor: store.settings.themeColor });
+    }
+    if (p === '/api/bridge/settings' && req.method === 'POST') {
+      try {
+        const info = await configureBridge(await readBody(req));
+        scheduleTick(0);
+        return send(res, 200, { ok: true, ...info });
+      } catch (error) { return send(res, 400, { ok: false, error: error.message }); }
+    }
+    if (p === '/api/bridge/reset-secret' && req.method === 'POST') {
+      return send(res, 200, { ok: true, ...resetSecret() });
+    }
+    if (p === '/api/bridge/push-test' && req.method === 'POST') {
+      return send(res, 200, await pushSnapshotToPhone({ push: { kind: 'test', trigger: 'test',
+        title: '轻松日程 · 测试推送', body: '跨网加密通道已接通' } }));
+    }
+    if (p === '/api/bridge/digest-now' && req.method === 'POST') {
+      return send(res, 200, await sendDigest());
     }
     if (p === '/api/bridge/enable' && req.method === 'POST') {
       const body = await readBody(req);
@@ -882,9 +1177,10 @@ function listen(port, attempt = 0) {
     const url = `http://127.0.0.1:${port}`;
     console.log(`\n  轻松日程已启动 → ${url}\n`);
     if (process.env.NO_OPEN !== '1') openUrl(url);
-    setInterval(tick, 20_000);
-    tick();
-    initBridge().catch((e) => console.error('[轻松打卡连接]', e.message));
+    scheduleTick(0);
+    initBridge({ phoneSchedule, organize: remoteOrganize, onStatus: () => publishStatus(),
+      status: () => ({ running: state.running, lastOrganizeAt: state.lastRunAt, nextOrganizeAt: decision().nextRunAt })
+    }).catch((e) => console.error('[轻松打卡连接]', e.message));
   });
 }
 

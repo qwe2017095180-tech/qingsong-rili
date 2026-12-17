@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>轻松日程</title>
 <link rel="icon" href="/schedule-icon.png" />
+<script src="/ui-shared.js"></script>
+<script src="/deadline.js"></script>
+<script>try { Theme.apply(localStorage.getItem('themeColor')); } catch {}</script>
 <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -15,6 +18,10 @@
     <span class="next-run" id="nextRun">—</span>
   </div>
   <div class="top-actions">
+    <div id="quickStrength">
+      <button class="btn" id="strengthBtn" type="button" aria-controls="strengthMenu" aria-expanded="false" title="切换检索强度">标准 ▾</button>
+      <div id="strengthMenu" hidden></div>
+    </div>
     <button class="btn primary" id="runBtn" type="button">立即整理</button>
     <button class="btn ghost" id="addBtn" type="button" title="添加日程">＋ 添加</button>
     <button class="btn ghost" id="annBtn" type="button" aria-label="更新与公告" title="更新与公告">🔔 公告<span class="dot" id="annDot" hidden></span></button>
@@ -90,7 +97,7 @@
     <div class="modal-head settings-modal-head">
       <div>
         <h2 id="settingsDialogTitle">更多设置</h2>
-        <div class="ann-head-sub">群聊监听、AI 渠道、手机联动与版本更新</div>
+        <div class="ann-head-sub">主题色、群聊监听、AI 渠道、手机联动与版本更新</div>
       </div>
       <button type="button" class="close" id="closeSettings" aria-label="关闭设置">×</button>
     </div>
@@ -101,6 +108,27 @@
     </div>
   </div>
 </dialog>
+
+<template id="backgroundSettings">
+  <section class="s-block background-settings">
+    <div class="s-title">启动与后台驻留</div>
+    <label class="switch"><input type="checkbox" name="autoLaunch">开机自动启动</label>
+    <label class="switch"><input type="checkbox" name="silentLaunch">开机静默启动（仅驻留托盘）</label>
+    <p class="hint">随开机启动或带 --silent 时可隐藏主窗口，手动打开应用仍会正常显示。</p>
+    <label class="switch"><input type="checkbox" name="closeToTray">关闭窗口时最小化到托盘</label>
+    <p class="hint">后台继续定时整理与提醒，右键托盘图标可退出。</p>
+    <p class="hint" id="desktopHint"></p>
+  </section>
+  <section class="s-block background-settings">
+    <div class="s-title">桌面提醒</div>
+    <label class="switch"><input type="checkbox" name="notifyOnNewNotices">整理出新日程时提醒</label>
+    <label class="switch"><input type="checkbox" name="notifyOnOrganizeError">自动整理失败时提醒</label>
+    <p class="hint">仅在配置错误或重试用尽时提醒一次。</p>
+    <label class="switch"><input type="checkbox" name="notifyBeforeDeadline">截止前提醒</label>
+    <fieldset class="reminder-minutes" id="reminderMinutes" aria-label="提前提醒时间"></fieldset>
+    <div class="test-reminder"><button class="btn ghost" id="testReminder" type="button">发送测试提醒</button><span class="hint" id="testFeedback" role="status"></span></div>
+  </section>
+</template>
 
 <aside class="drawer settings" id="addDrawer" hidden>
   <div class="drawer-head">
@@ -378,9 +406,9 @@
         <div class="wizard-card-head">
           <div>
             <div class="wizard-card-title">📱 可选：连接手机「轻松打卡」</div>
-            <div class="wizard-card-desc" id="wizardBridgeDesc">开启局域网配对后，电脑整理出的日程会自动同步到手机「今日日程」。</div>
+            <div class="wizard-card-desc" id="wizardBridgeDesc">扫码开启跨网加密同步，也可使用同一 Wi-Fi 下的局域网直连。</div>
           </div>
-          <a class="btn ghost" href="/bridge.html" target="_blank" rel="noopener noreferrer">前往配对 ↗</a>
+          <a class="btn ghost" href="/bridge.html">前往配对 ↗</a>
         </div>
       </div>
     </section>
@@ -437,7 +465,6 @@
 </dialog>
 
 <script src="/provider-icons.js"></script>
-<script src="/ui-shared.js"></script>
 <script src="/app.js"></script>
 <script src="/add.js"></script>
 <script src="/setup.js"></script>

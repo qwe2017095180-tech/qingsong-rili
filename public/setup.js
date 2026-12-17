@@ -762,9 +762,10 @@ function renderWizardSummary() {
   const bridge = setupState.diagnostics?.bridge;
 
   if ($('wizardBridgeDesc') && bridge) {
-    $('wizardBridgeDesc').textContent = bridge.enabled && bridge.listening
-      ? `局域网同步已开启（端口 ${bridge.port}，配对码 ${bridge.token}），手机端可直接同步。`
-      : '开启局域网配对后，电脑整理出的日程会自动同步到手机「轻松打卡」的今日日程。';
+    $('wizardBridgeDesc').textContent = bridge.relayStatus === 'connected'
+      ? '跨网加密通道已连接，可管理手机即时提醒和定时汇总。'
+      : bridge.listening ? '局域网直连已开启，可前往配对页扫码。'
+      : '扫码开启跨网加密同步，也可使用同一 Wi-Fi 下的局域网直连。';
   }
 
   const items = [

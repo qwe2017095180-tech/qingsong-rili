@@ -21,6 +21,13 @@ const FUN_META = {
 };
 const FUN_CATS = Object.keys(FUN_META);
 
+const EXTRACT_STRENGTHS = {
+  concise: { label: '精简', description: '只整理明确的截止时间和行动要求，事项更少，耗时和 Token 消耗较低。' },
+  standard: { label: '标准', description: '覆盖常见教务通知和待办，兼顾召回、噪声与耗时。' },
+  detailed: { label: '细致', description: '保留更多短提醒与无截止时间的通知，分开记录不同阶段，耗时和 Token 消耗会增加。' },
+  thorough: { label: '最全', description: '收录更多简短提醒、引用和文件标题，内容多时分批整理，耗时和 Token 消耗最高。' },
+};
+
 const app = {
   data: null,
   mode: 'notice',          // notice | fun
@@ -37,6 +44,7 @@ const app = {
   groupQuery: '',
   disconnected: false,
   draft: null,
+  loadId: 0,
   pollTimer: null,
   tickTimer: null,
 };
@@ -57,13 +65,7 @@ function relTime(ts) {
 }
 
 // ── 时间工具 ──────────────────────────────────────────────
-function parseDeadline(s) {
-  if (!s) return null;
-  const m = String(s).match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?/);
-  if (!m) return null;
-  const d = new Date(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 23, m[5] ? +m[5] : 59, 0, 0);
-  return isNaN(d.getTime()) ? null : d;
-}
+// parseDeadline is shared with the desktop reminder scheduler.
 
 function localDayKey(date) {
   return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
@@ -166,24 +168,33 @@ function toLocalInput(s) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function nextRunText(s) {
-  const times = s.times || [];
-  if (!times.length) return '未设置自动整理';
-  const now = new Date();
-  const cands = [];
-  for (let d = 0; d < 9; d++) {
-    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + d);
-    if (s.days === 'weekday' && (day.getDay() === 0 || day.getDay() === 6)) continue;
-    for (const t of times) {
-      const [h, m] = t.split(':').map(Number);
-      const dt = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m, 0);
-      if (dt.getTime() > now.getTime() + 15000) cands.push(dt);
-    }
-  }
-  cands.sort((a, b) => a - b);
-  if (!cands.length) return '未设置自动整理';
-  const dt = cands[0];
-  return `下次整理 ${dt.getMonth() + 1}月${dt.getDate()}日 ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+function nextRunText() {
+  const scheduler = app.data?.scheduler;
+  if (!scheduler) return '正在读取整理计划…';
+  const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (!scheduler.enabled) return '未设置自动整理';
+  if (scheduler.status === 'running') return '正在整理…';
+  if (scheduler.status === 'no_groups') return '选择通知群后自动整理';
+  if (scheduler.status === 'backend_not_ready') return '配置 AI 渠道后自动整理';
+  if (scheduler.status === 'grace') return '网络就绪后补跑整理…';
+  const retry = scheduler.pendingRetry;
+  if (retry) return `自动整理将于 ${clock(retry.nextRetryAt)} 重试 (${retry.attempts}/${retry.maxRetries})`;
+  if (['auto', 'catchup'].includes(scheduler.status)) return '即将开始整理…';
+  if (!scheduler.nextRunAt) return '等待下次整理';
+  const date = new Date(scheduler.nextRunAt);
+  const today = new Date();
+  const label = localDayKey(date) === localDayKey(today) ? '今天' :
+    localDayKey(date) === localDayKey(dayAtOffset(today, 1)) ? '明天' : `${date.getMonth() + 1}月${date.getDate()}日`;
+  return `下次整理 ${label} ${clock(date)}`;
+}
+
+function refreshBackgroundStatus() {
+  const s = app.data.scheduler;
+  const desktop = app.data.desktop;
+  if ($('scheduleSummary')) $('scheduleSummary').textContent = [nextRunText(), s?.lastScheduledError && '上次自动整理：' + s.lastScheduledError].filter(Boolean).join(' · ');
+  if ($('desktopHint')) $('desktopHint').textContent = desktop?.connected
+    ? desktop.autoLaunchError || (desktop.autoLaunchSupported ? '桌面版已连接' : '当前桌面平台不支持开机自启')
+    : '仅桌面版支持开机自启与托盘驻留';
 }
 
 
@@ -348,11 +359,14 @@ function afterRun(data) {
 }
 
 async function load({ quiet = false } = {}) {
+  const loadId = ++app.loadId;
   try {
     const data = await api('/api/state');
+    if (loadId !== app.loadId) return;
     const wasDisconnected = app.disconnected;
     app.disconnected = false;
     app.data = data;
+    if (!app.draft) Theme.apply(data.settings?.themeColor, { persist: true });
     render();
     afterRun(data);
     if (typeof maybeOpenOnboarding === 'function') maybeOpenOnboarding();
@@ -361,13 +375,14 @@ async function load({ quiet = false } = {}) {
       if ($('settingsDialog')?.open && app.groupError) retryGroups();
     }
   } catch (e) {
+    if (loadId !== app.loadId) return;
     const firstDisconnect = !app.disconnected;
     app.disconnected = true;
     if (!quiet || firstDisconnect) {
       toast(e?.isNetwork ? '连不上本地服务，请确认启动窗口还开着' : (e?.message || '读取状态失败'));
     }
   } finally {
-    schedulePoll();
+    if (loadId === app.loadId) schedulePoll();
   }
 }
 
@@ -440,7 +455,10 @@ function render() {
   if (!app.data) return;
   const { settings, state, env } = app.data;
 
-  $('nextRun').textContent = app.mode === 'fun' ? funNextRunText() : nextRunText(settings);
+  $('quickStrength').hidden = app.mode === 'fun';
+  $('strengthBtn').textContent = EXTRACT_STRENGTHS[settings.extractStrength].label + ' ▾';
+  $('nextRun').textContent = app.mode === 'fun' ? funNextRunText() : nextRunText();
+  refreshBackgroundStatus();
   $('runBtn').disabled = app.mode === 'fun' ? Boolean(app.data.fun?.running) : state.running;
 
   const strip = $('setupStrip');
@@ -506,7 +524,8 @@ function updateRunBar(state) {
   $('runText').textContent = phase || '正在整理…';
   let pct = 12;
   const m = String(phase || '').match(/(\d+)\s*\/\s*(\d+)/);
-  if (m) pct = 22 + (+m[1] / +m[2]) * 52;
+  if (m && /批\)/.test(phase)) pct = 76 + (+m[1] / +m[2]) * 16;
+  else if (m) pct = 22 + (+m[1] / +m[2]) * 52;
   else if (/同步/.test(phase)) pct = 16;
   else if (/正在由|总结|WorkBuddy|分类整理|整理娱乐|正在整理/.test(phase)) pct = 78;
   else if (/保存/.test(phase)) pct = 94;
@@ -876,29 +895,47 @@ function renderDetail() {
 // ── 设置弹窗 ──────────────────────────────────────────────
 function openSettings() {
   const s = app.data?.settings;
-  if (!s) return;
+  const dlg = $('settingsDialog');
+  if (!s || dlg.open) return;
+  const themeColor = Theme.normalize(s.themeColor);
   app.draft = {
     times: [...(s.times || [])],
     days: s.days || 'daily',
     groups: (s.groups || []).map((g) => ({ ...g })),
     funGroups: (s.funGroups || []).map((g) => ({ ...g })),
     updateMirror: s.updateMirror || '',
+    extractStrength: Object.hasOwn(EXTRACT_STRENGTHS, s.extractStrength) ? s.extractStrength : 'standard',
+    themeColor,
+    savedThemeColor: themeColor,
+    background: Object.fromEntries(['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices',
+      'notifyOnOrganizeError', 'notifyBeforeDeadline'].map(key => [key, s[key]])),
+    minutes: [...s.deadlineReminderMinutes],
   };
   renderSettings();
-  const dlg = $('settingsDialog');
-  if (dlg && !dlg.open) dlg.showModal();
+  dlg.showModal();
   loadGroups();
 }
 
 function closeSettings() {
+  if (app.draft?.saving) return false;
   const dlg = $('settingsDialog');
+  discardSettingsDraft();
   if (dlg?.open) dlg.close();
+  return true;
+}
+
+function discardSettingsDraft() {
+  if (app.draft) Theme.apply(app.draft.savedThemeColor);
   app.draft = null;
 }
 
 ModalQueue.bindBackdropClose($('settingsDialog'), { onClose: closeSettings });
-$('settingsDialog')?.addEventListener('close', () => {
-  app.draft = null;
+$('settingsDialog').addEventListener('cancel', (event) => {
+  event.preventDefault();
+  closeSettings();
+});
+$('settingsDialog').addEventListener('close', () => {
+  if (!$('settingsDialog').open) discardSettingsDraft();
 });
 
 function updateSettingsGroupListUi() {
@@ -1022,7 +1059,6 @@ function renderSettings() {
   const env = app.data?.env || {};
   const tab = app.settingsTab || 'groups';
   const activePid = env.provider || 'deepseek';
-  const bridge = app.data?.bridge;
 
   $('settingsBody').innerHTML = `
     <div class="seg settings-tabs" id="settingsTabs" role="tablist">
@@ -1034,6 +1070,19 @@ function renderSettings() {
 
     <!-- 1. 群聊与定时 -->
     <div class="settings-pane" data-spane="groups" ${tab === 'groups' ? '' : 'hidden'}>
+      <div class="s-block">
+        <div class="s-title" id="themeColorTitle">主题色</div>
+        <div class="theme-options" id="themeOptions" role="group" aria-labelledby="themeColorTitle">
+          ${Theme.PALETTE.map(([label, color]) => `<button type="button" class="theme-swatch"
+            data-theme-color="${color}" style="--swatch:${color}" title="${label}" aria-label="${label}"
+            aria-pressed="${color === d.themeColor}"><span aria-hidden="true">✓</span></button>`).join('')}
+        </div>
+        <div class="theme-controls">
+          <label class="theme-custom">自定义 <input type="color" id="themePicker" value="${d.themeColor}" /></label>
+          <input class="s-input theme-hex" type="text" id="themeHex" aria-label="主题色十六进制值" value="${d.themeColor.toUpperCase()}" readonly />
+          <button type="button" class="btn ghost mirror-chip" id="resetTheme">恢复默认</button>
+        </div>
+      </div>
       <div class="s-block">
         <div class="s-title">👥 监听哪些群</div>
         ${renderGroupPickerHtml({
@@ -1070,11 +1119,23 @@ function renderSettings() {
             <input type="date" class="s-input" id="termStart" value="${app.data.settings.termStart || ''}" />
           </label>
         </div>
+        <p class="hint" id="scheduleSummary"></p>
       </div>
+      ${$('backgroundSettings').innerHTML}
     </div>
 
     <!-- 2. AI 渠道 -->
     <div class="settings-pane" data-spane="ai" ${tab === 'ai' ? '' : 'hidden'}>
+      <div class="s-block">
+        <div class="s-title" id="extractStrengthTitle">模型检索强度</div>
+        <div class="seg extract-strength" id="extractStrength" role="group" aria-labelledby="extractStrengthTitle" aria-describedby="extractStrengthDesc">
+          ${Object.entries(EXTRACT_STRENGTHS).map(([value, { label }]) => `<button type="button"
+            data-strength="${value}" class="${value === d.extractStrength ? 'on' : ''}"
+            aria-pressed="${value === d.extractStrength}">${label}</button>`).join('')}
+        </div>
+        <div class="s-desc strength-desc" id="extractStrengthDesc" aria-live="polite">${EXTRACT_STRENGTHS[d.extractStrength].description}</div>
+        <div class="s-desc">消息较早时可延长「往回看多久」。图片里的文字可粘贴整理${env.ocrAvailable ? '，也可开启「读取群里的图片文字」' : ''}。</div>
+      </div>
       <div class="s-block">
         <div class="s-title">🤖 模型渠道商（默认 DeepSeek）</div>
         <div class="s-desc">通知提取与娱乐群总结都会使用当前选择的渠道；各渠道的 Key 独立保存在本机，切换不丢失。</div>
@@ -1138,9 +1199,13 @@ function renderSettings() {
           <div class="wizard-card-head" style="margin-bottom:6px">
             <div>
               <div class="wizard-card-title">📱 连接手机「轻松打卡」</div>
-              <div class="wizard-card-desc">${bridge?.enabled && bridge?.listening ? `局域网同步已开启（端口 ${bridge.port}），手机端可随时同步今日日程。` : '开启同一 Wi-Fi 下的局域网同步后，电脑待办与手机打卡互相实时打通。'}</div>
+              <div class="wizard-card-desc" id="bridgeSummary"></div>
             </div>
-            <a class="btn ghost" href="/bridge.html" target="_blank" rel="noopener noreferrer">打开配对页 ↗</a>
+            <a class="btn ghost" href="/bridge.html">管理连接 ↗</a>
+          </div>
+          <div class="top-actions">
+            <button class="btn primary" id="copyPair" type="button">复制配对口令</button>
+            <button class="btn ghost" id="testPhone" type="button">发送测试推送</button>
           </div>
         </div>
       </div>
@@ -1185,15 +1250,122 @@ function renderRunLog() {
   if (!runs.length) return '还没有整理记录。';
   return runs.slice(0, 5).map((r) => {
     const t = new Date(r.at);
-    const when = `${t.getMonth() + 1}/${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
+    const strength = EXTRACT_STRENGTHS[r.extractStrength]?.label;
+    const label = ({ auto: '定时', catchup: '补跑', retry: '重试' })[r.trigger || r.type] || '手动';
+    const when = `<span class="trigger-label">${label}</span> ${t.getMonth() + 1}/${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}${strength && r.extractStrength !== 'standard' ? ` · ${strength}` : ''}`;
     if (r.error) return `<div>${when} · 失败：${esc(r.error)}</div>`;
     if (r.engine === 'none') return `<div>${when} · ${esc(r.note || '没有新消息')}</div>`;
-    return `<div>${when} · 读了 <b>${r.totalMsgs || 0}</b> 条，整理出 <b>${r.items || 0}</b> 条通知${r.added ? `（新增 ${r.added}）` : ''}${!r.items && r.note ? ` · ${esc(r.note)}` : ''}</div>`;
+    return `<div>${when} · 读了 <b>${r.totalMsgs || 0}</b> 条，整理出 <b>${r.items || 0}</b> 条通知${r.added ? `（新增 ${r.added}）` : ''}${r.note ? ` · ${esc(r.note)}` : ''}</div>`;
   }).join('');
 }
 
+async function testReminder() {
+  const feedback = $('testFeedback');
+  const button = $('testReminder');
+  button.disabled = true;
+  try {
+    const web = window.Notification;
+    const permission = !app.data.desktop?.connected && web?.permission === 'default'
+      ? web.requestPermission().catch(() => 'denied') : null;
+    const res = await api('/api/notifications/test', { method: 'POST' });
+    if (res.deliveredTo === 'desktop') feedback.textContent = res.hint;
+    else if (!web) feedback.textContent = '当前浏览器不支持系统通知，可在桌面版测试。';
+    else if ((await permission || web.permission) !== 'granted') feedback.textContent = '浏览器尚未允许通知，可在网站权限中开启。';
+    else {
+      const n = new web(res.notification.title, { body: res.notification.body });
+      n.onclick = () => { window.focus(); window.__qingsongNavigate(res.notification.payload); };
+      feedback.textContent = '测试提醒已发送到浏览器。';
+    }
+  } catch (error) { feedback.textContent = '暂时无法发送测试提醒：' + error.message; }
+  finally { button.disabled = false; }
+}
+
+window.__qingsongNavigate = async function (payload) {
+  if (!payload || !['settings', 'notices'].includes(payload.tab)) return;
+  await load({ quiet: true });
+  if (!app.data) return;
+  if (payload.tab === 'settings') {
+    app.settingsTab = payload.stab === 'ai' ? 'ai' : 'updates';
+    if ($('settingsDialog').open) $('settingsTabs').querySelector('[data-stab="' + app.settingsTab + '"]').click();
+    else openSettings();
+    return;
+  }
+  if ($('settingsDialog').open) closeSettings();
+  app.mode = 'notice';
+  app.tab = 'all';
+  render();
+  if (notices().some(n => n.id === payload.noticeId)) openDetail(payload.noticeId);
+};
+
 function bindSettings() {
   const d = app.draft;
+  refreshBackgroundStatus();
+  for (const input of $('settingsBody').querySelectorAll('.background-settings .switch input')) {
+    input.checked = d.background[input.name];
+    input.onchange = () => {
+      d.background[input.name] = input.checked;
+      $('reminderMinutes').disabled = !d.background.notifyBeforeDeadline;
+    };
+  }
+  const minutes = $('reminderMinutes');
+  minutes.disabled = !d.background.notifyBeforeDeadline;
+  const options = [...new Set([15, 30, 60, 120, 1440, ...d.minutes])].sort((a, b) => a - b);
+  minutes.innerHTML = options.map(n => `<label><input type="checkbox" value="${n}" ${d.minutes.includes(n) ? 'checked' : ''}>
+    ${({ 60: '1 小时', 120: '2 小时', 1440: '1 天' })[n] || n + ' 分钟'}</label>`).join('');
+  minutes.onchange = () => { d.minutes = [...minutes.querySelectorAll(':checked')].map(i => Number(i.value)); };
+  $('testReminder').onclick = testReminder;
+
+  function showConnection(s) {
+    $('bridgeSummary').textContent = '跨网加密通道 · ' + ({ connected: '已连接', connecting: '连接中', error: '重连中' }[s?.relayStatus] || '未开启') +
+      (s?.listening ? '　局域网直连 · ' + s.port : '　可在管理页设置配对和定时汇总');
+    $('testPhone').disabled = !s?.enabled || !s?.relayEnabled;
+  }
+  showConnection(app.data.bridge);
+  api('/api/bridge/info').then(s => { if ($('bridgeSummary') && s.ok) showConnection(s); }).catch(() => {});
+  $('copyPair').onclick = async () => {
+    try {
+      const s = await api('/api/bridge/info');
+      if (!s.ok) throw Error();
+      await navigator.clipboard.writeText(s.pairingUri);
+      toast('已复制配对口令，请勿转发');
+    } catch { toast('请前往管理页扫码配对'); }
+  };
+  $('testPhone').onclick = async () => {
+    try {
+      const s = await api('/api/bridge/push-test', { method: 'POST', body: '{}' });
+      toast(s.ok ? '测试推送已发往加密信箱' : s.error);
+    } catch (error) { toast(error.message); }
+  };
+
+  const strengthControl = $('extractStrength');
+  strengthControl.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-strength]');
+    if (!button) return;
+    d.extractStrength = button.dataset.strength;
+    for (const option of strengthControl.querySelectorAll('[data-strength]')) {
+      const selected = option === button;
+      option.classList.toggle('on', selected);
+      option.setAttribute('aria-pressed', selected);
+    }
+    $('extractStrengthDesc').textContent = EXTRACT_STRENGTHS[d.extractStrength].description;
+  });
+
+  const themeOptions = $('themeOptions');
+  const previewTheme = (value) => {
+    d.themeColor = Theme.normalize(value);
+    if ($('themePicker').value !== d.themeColor) $('themePicker').value = d.themeColor;
+    $('themeHex').value = d.themeColor.toUpperCase();
+    for (const option of themeOptions.querySelectorAll('[data-theme-color]')) {
+      option.setAttribute('aria-pressed', option.dataset.themeColor === d.themeColor);
+    }
+    Theme.apply(d.themeColor);
+  };
+  themeOptions.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-theme-color]');
+    if (button) previewTheme(button.dataset.themeColor);
+  });
+  $('themePicker').addEventListener('input', (event) => previewTheme(event.target.value));
+  $('resetTheme').onclick = () => previewTheme(Theme.DEFAULT);
 
   $('settingsTabs')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-stab]');
@@ -1307,16 +1479,13 @@ function bindSettings() {
     if (btn) $('apiModel').value = btn.dataset.settingsModel;
   });
   $('openWizardFromSettings')?.addEventListener('click', () => {
-    closeSettings();
-    if (typeof openSetupDialog === 'function') openSetupDialog({ step: 1 });
+    if (closeSettings() && typeof openSetupDialog === 'function') openSetupDialog({ step: 1 });
   });
   $('openSetupGuideBtn')?.addEventListener('click', () => {
-    closeSettings();
-    if (typeof openSetupDialog === 'function') openSetupDialog({ step: 2 });
+    if (closeSettings() && typeof openSetupDialog === 'function') openSetupDialog({ step: 2 });
   });
   $('openAnnFromSettings')?.addEventListener('click', () => {
-    closeSettings();
-    openAnnouncements();
+    if (closeSettings()) openAnnouncements();
   });
   $('settingsWorkbuddyLogin')?.addEventListener('click', async () => {
     const fb = $('settingsAiFeedback');
@@ -1364,6 +1533,7 @@ function bindSettings() {
   }
 
   $('saveSettings').onclick = async () => {
+    if (d.saving) return;
     const pid = $('aiProvider')?.value || 'deepseek';
     const body = {
       times: d.times,
@@ -1371,7 +1541,10 @@ function bindSettings() {
       groups: d.groups,
       lookbackHours: Number($('lookback').value),
       funGroups: d.funGroups,
-      ocrImages: false,
+      extractStrength: d.extractStrength,
+      themeColor: d.themeColor,
+      ...d.background,
+      deadlineReminderMinutes: d.minutes,
       termStart: $('termStart').value || null,
       aiProvider: pid,
       organizeBackend: pid === 'workbuddy' ? 'workbuddy' : (pid === 'deepseek' ? 'deepseek' : 'openai'),
@@ -1381,8 +1554,11 @@ function bindSettings() {
       onboardingDone: true,
       updateMirror: $('updateMirror')?.value.trim() || '',
     };
-    const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-    if (res.ok) {
+    d.saving = true;
+    $('saveSettings').disabled = true;
+    try {
+      const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(res.error || '保存失败');
       if (app.data) {
         if (res.settings) app.data.settings = res.settings;
         if (res.env) app.data.env = { ...app.data.env, ...res.env };
@@ -1390,11 +1566,17 @@ function bindSettings() {
           app.data.env = { ...app.data.env, ready: true, apiConfigured: true, deepseekConfigured: true };
         }
       }
+      d.savedThemeColor = Theme.normalize(res.settings.themeColor);
+      Theme.apply(d.savedThemeColor, { persist: true });
+      d.saving = false;
       toast('设置已保存');
       closeSettings();
       await load({ quiet: true });
-    } else {
-      toast('保存失败');
+    } catch (error) {
+      toast(error.message || '保存失败');
+    } finally {
+      d.saving = false;
+      $('saveSettings').disabled = false;
     }
   };
   $('cancelSettings').onclick = closeSettings;
@@ -1542,6 +1724,34 @@ $('runBtn').onclick = async () => {
   }
 };
 
+function toggleStrength(open) {
+  $('strengthMenu').hidden = !open;
+  $('strengthBtn').setAttribute('aria-expanded', open);
+  if (!open) return;
+  const hints = ['明确的截止与行动要求', '日常教务通知和待办', '短提醒和分阶段通知', '引用、文件标题和更多短消息'];
+  $('strengthMenu').replaceChildren(...Object.entries(EXTRACT_STRENGTHS).map(([key, item], i) => {
+    const button = document.createElement('button');
+    button.setAttribute('aria-pressed', key === app.data.settings.extractStrength);
+    button.innerHTML = '<strong>' + item.label + '</strong><small>' + hints[i] + '</small>';
+    button.onclick = async () => {
+      toggleStrength(false);
+      $('strengthBtn').disabled = true;
+      try {
+        const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ extractStrength: key }) });
+        if (!result.ok) throw Error(result.error);
+        app.data.settings = result.settings;
+        if ($('settingsDialog').open) $('extractStrength').querySelector('[data-strength=' + key + ']').click();
+        render();
+        toast('检索强度已切换为「' + item.label + '」');
+      } catch (error) { toast(error.message); }
+      finally { $('strengthBtn').disabled = false; }
+    };
+    return button;
+  }));
+}
+$('strengthBtn').onclick = () => { if (app.data) toggleStrength($('strengthMenu').hidden); };
+document.addEventListener('click', e => { if (!e.target.closest('#quickStrength')) toggleStrength(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleStrength(false); });
 $('settingsBtn').onclick = openSettings;
 $('annBtn').onclick = () => {
   if ($('annDialog')?.open) closeAnnouncements();

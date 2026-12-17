@@ -1,23 +1,49 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <UserNotifications/UserNotifications.h>
 
-@interface QingsongAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+@interface QingsongAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSTask *serverTask;
 @property (nonatomic, assign) BOOL ownsServer;
 @property (nonatomic, strong) NSURL *serverURL;
 @property (nonatomic, copy) NSString *projectDir;
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, copy) NSDictionary *lastPrefs;
+@property (nonatomic, copy) NSDictionary *pendingNavigation;
+@property (nonatomic, strong) NSMutableSet<NSString *> *inFlight;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *delivered;
+@property (nonatomic, copy) NSString *launchError;
+@property (nonatomic, copy) NSString *notifyError;
+@property (nonatomic) BOOL silent, closeToTray, autoLaunchApplied, prefsPending, queuePending, pageReady;
 @end
 
 @implementation QingsongAppDelegate
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     self.projectDir = [self resolveProjectDir];
+    self.closeToTray = YES;
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    self.silent = [args containsObject:@"--silent"] || [args containsObject:@"--hidden"] || [args containsObject:@"--autostart-silent"];
+    self.inFlight = [NSMutableSet set];
+    self.delivered = [NSMutableDictionary dictionary];
+    [UNUserNotificationCenter currentNotificationCenter].delegate = self;
     [self setupMenu];
-    [self setupWindow];
-    [self showSplash:@"正在启动轻松日程…" isError:NO];
     [self probeWechatContainerAccess];
+    self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    self.statusItem.button.image = [NSImage imageWithSystemSymbolName:@"calendar" accessibilityDescription:@"轻松日程"];
+    self.statusItem.button.toolTip = @"轻松日程";
+    NSMenu *trayMenu = [[NSMenu alloc] init];
+    for (NSArray *item in @[@[@"打开轻松日程", @"showMainWindow"], @[@"立即整理", @"organizeNow"], @[@"退出轻松日程", @"quitApp"]]) {
+        NSMenuItem *entry = [trayMenu addItemWithTitle:item[0] action:NSSelectorFromString(item[1]) keyEquivalent:@""];
+        entry.target = self;
+    }
+    self.statusItem.menu = trayMenu;
+    if (self.silent) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    else [self showMainWindow];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
     [self bootstrapServer];
 }
 
@@ -32,20 +58,199 @@
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     if (!flag) {
-        [self.window makeKeyAndOrderFront:nil];
+        [self showMainWindow];
     }
     return YES;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
-    return YES;
+    return !self.closeToTray;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self.pollTimer invalidate];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [self stopOwnedServer];
 }
 
 #pragma mark - Window & Menu
+- (void)quitApp { [NSApp terminate:nil]; }
+
+- (void)showMainWindow {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    if (!self.window) {
+        [self setupWindow];
+        if (self.serverURL) [self goHome];
+        else [self showSplash:@"正在启动轻松日程…" isError:NO];
+    }
+    [self.window deminiaturize:nil];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [self navigateIfReady];
+    [self hello];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (!self.closeToTray) return YES;
+    [sender orderOut:nil];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [self hello];
+    return NO;
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note { [self hello]; }
+- (void)windowDidResignKey:(NSNotification *)note { [self hello]; }
+
+- (void)api:(NSString *)route body:(NSDictionary *)body completion:(void (^)(NSDictionary *))completion {
+    if (!self.serverURL) { if (completion) completion(nil); return; }
+    NSURL *url = [NSURL URLWithString:route relativeToURL:self.serverURL];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = 8;
+    if (body) {
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    }
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+        if (!completion) return;
+        id obj = !error && data && [(NSHTTPURLResponse *)resp statusCode] == 200
+            ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ completion([obj isKindOfClass:NSDictionary.class] ? obj : nil); });
+    }];
+    [task resume];
+}
+
+- (void)hello {
+    [self api:@"/api/desktop/hello" body:@{@"platform": @"darwin", @"isPackaged": @YES, @"autoLaunchSupported": @YES,
+        @"traySupported": @(self.statusItem != nil), @"notificationSupported": @YES, @"launchedSilently": @(self.silent),
+        @"autoLaunchApplied": @(self.autoLaunchApplied), @"autoLaunchError": self.launchError ?: NSNull.null,
+        @"lastNotifyError": self.notifyError ?: NSNull.null, @"windowVisible": @(self.window.isVisible && !self.window.isMiniaturized),
+        @"windowFocused": @(self.window.isKeyWindow && NSApp.isActive)} completion:nil];
+}
+
+- (void)organizeNow {
+    [self api:@"/api/run" body:@{} completion:^(NSDictionary *result) {
+        if (![result[@"ok"] boolValue]) {
+            self.pendingNavigation = @{@"tab": @"settings", @"stab": @"ai"};
+            [self showMainWindow];
+        }
+    }];
+}
+
+- (void)syncPrefs:(NSDictionary *)prefs {
+    BOOL enabled = [prefs[@"autoLaunch"] boolValue], silent = [prefs[@"silentLaunch"] boolValue];
+    self.closeToTray = [prefs[@"closeToTray"] boolValue];
+    BOOL changed = self.lastPrefs
+        ? enabled != [self.lastPrefs[@"autoLaunch"] boolValue] || (enabled && silent != [self.lastPrefs[@"silentLaunch"] boolValue])
+        : enabled || [prefs[@"autoLaunchRevision"] boolValue];
+    self.lastPrefs = prefs;
+    if (!changed) return;
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents"];
+    NSString *label = @"com.qingsong.rili.desktop";
+    NSString *file = [dir stringByAppendingPathComponent:[label stringByAppendingString:@".plist"]];
+    NSError *error = nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (enabled) {
+        NSMutableArray *args = [NSMutableArray arrayWithObject:NSBundle.mainBundle.executablePath];
+        if (silent) [args addObject:@"--silent"];
+        NSDictionary *plist = @{@"Label": label, @"ProgramArguments": args, @"RunAtLoad": @YES};
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
+        if (data && [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error])
+            [data writeToFile:file options:NSDataWritingAtomic error:&error];
+    } else if ([fm fileExistsAtPath:file]) { [fm removeItemAtPath:file error:&error]; }
+    self.launchError = error.localizedDescription;
+    if (!error) self.autoLaunchApplied = enabled;
+    [self hello];
+}
+
+- (void)ack:(NSString *)identifier {
+    [self api:@"/api/notifications/ack" body:@{@"id":identifier} completion:nil];
+}
+
+- (void)deliver:(NSDictionary *)item {
+    NSString *identifier = item[@"id"];
+    if (!identifier || [self.inFlight containsObject:identifier]) return;
+    if (self.delivered[identifier]) { [self ack:identifier]; return; }
+    [self.inFlight addObject:identifier];
+    void (^finish)(NSString *) = ^(NSString *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.inFlight removeObject:identifier];
+            self.delivered[identifier] = item[@"expiresAt"];
+            self.notifyError = error;
+            [self ack:identifier];
+            [self hello];
+        });
+    };
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *error) {
+        if (!granted || error) { finish(error.localizedDescription ?: @"请在系统设置中允许轻松日程通知"); return; }
+        if ([item[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970 * 1000) { finish(nil); return; }
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = item[@"title"];
+        content.body = item[@"body"];
+        content.userInfo = item[@"payload"];
+        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
+        [center addNotificationRequest:req withCompletionHandler:^(NSError *err) { finish(err.localizedDescription); }];
+    }];
+}
+
+- (void)pollDesktop {
+    [self hello];
+    if (!self.prefsPending) {
+        self.prefsPending = YES;
+        [self api:@"/api/desktop/prefs" body:nil completion:^(NSDictionary *prefs) {
+            self.prefsPending = NO;
+            if (prefs) [self syncPrefs:prefs];
+        }];
+    }
+    if (self.queuePending) return;
+    self.queuePending = YES;
+    [self api:@"/api/notifications/pending" body:nil completion:^(NSDictionary *result) {
+        self.queuePending = NO;
+        double now = NSDate.date.timeIntervalSince1970 * 1000;
+        for (NSString *key in self.delivered.allKeys)
+            if (self.delivered[key].doubleValue <= now) [self.delivered removeObjectForKey:key];
+        for (NSDictionary *item in result[@"notifications"]) [self deliver:item];
+    }];
+}
+
+- (void)serverReady {
+    if (self.webView) [self goHome];
+    [self pollDesktop];
+    __weak typeof(self) weakSelf = self;
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) { [weakSelf pollDesktop]; }];
+}
+
+- (void)didWake:(NSNotification *)note {
+    [self api:@"/api/scheduler/wake" body:@{} completion:^(NSDictionary *result) { [self pollDesktop]; }];
+}
+
+- (void)navigateIfReady {
+    if (!self.pendingNavigation || !self.pageReady || ![self isInternalURL:self.webView.URL]) return;
+    [self.webView callAsyncJavaScript:@"return await window.__qingsongNavigate(payload)"
+        arguments:@{@"payload":self.pendingNavigation} inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    self.pendingNavigation = nil;
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    self.pageReady = [self isInternalURL:webView.URL];
+    [self navigateIfReady];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)note
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
+    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.pendingNavigation = response.notification.request.content.userInfo;
+        [self showMainWindow];
+        completion();
+    });
+}
+
 
 - (void)setupWindow {
     NSRect frame = NSMakeRect(0, 0, 1260, 860);
@@ -56,6 +261,7 @@
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"轻松日程";
+    self.window.releasedWhenClosed = NO;
     self.window.minSize = NSMakeSize(860, 600);
     self.window.backgroundColor = [NSColor colorWithCalibratedRed:0.953 green:0.933 blue:0.933 alpha:1.0];
     self.window.delegate = self;
@@ -201,9 +407,10 @@
     cfg.timeoutIntervalForRequest = 0.8;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
 
-    for (int offset = 0; offset < 20; offset++) {
-        int port = 7788 + offset;
-        NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%d/api/state", port];
+    int configuredPort = [NSProcessInfo.processInfo.environment[@"PORT"] intValue];
+    for (int offset = 0; offset < (configuredPort > 0 ? 1 : 20); offset++) {
+        int port = (configuredPort > 0 ? configuredPort : 7788) + offset;
+        NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%d/api/desktop/prefs", port];
         NSURL *stateURL = [NSURL URLWithString:urlStr];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block BOOL matched = NO;
@@ -212,7 +419,7 @@
             NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
             if (!err && http.statusCode == 200 && data) {
                 id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]] && obj[@"settings"] && obj[@"env"]) {
+                if ([obj isKindOfClass:[NSDictionary class]] && obj[@"autoLaunch"] && obj[@"closeToTray"]) {
                     matched = YES;
                 }
             }
@@ -330,7 +537,7 @@
             self.ownsServer = NO;
             self.serverURL = existing;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.webView loadRequest:[NSURLRequest requestWithURL:existing]];
+                [self serverReady];
             });
             return;
         }
@@ -340,11 +547,12 @@
         if (started) {
             self.serverURL = started;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.webView loadRequest:[NSURLRequest requestWithURL:started]];
+                [self serverReady];
             });
         } else {
             NSString *msg = err ? [NSString stringWithFormat:@"启动失败：%@", err.localizedDescription] : @"启动失败";
             dispatch_async(dispatch_get_main_queue(), ^{
+                [self showMainWindow];
                 [self showSplash:msg isError:YES];
             });
         }
@@ -377,8 +585,8 @@
 #pragma mark - WKNavigationDelegate & WKUIDelegate
 
 - (BOOL)isInternalURL:(NSURL *)url {
-    NSString *host = url.host.lowercaseString;
-    return [host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"];
+    return [url.scheme isEqualToString:self.serverURL.scheme] && [url.host isEqualToString:self.serverURL.host]
+        && [url.port isEqual:self.serverURL.port];
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {

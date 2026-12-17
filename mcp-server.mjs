@@ -90,13 +90,14 @@ async function getPending(args = {}) {
       failed.push(`${g.name || g.wxid}：${e.message}`);
     }
   }
-  const packed = messagesToText(chats, { maxCharsPerGroup: 18000 });
+  const packed = messagesToText(chats, { maxCharsPerGroup: 18000, totalCharBudget: Infinity });
   let head = `范围：最近 ${hours} 小时，${chats.length} 个群，${packed.kept} 条消息。\n` +
     `整理要求：category 只能取 作业/兼职/比赛/活动/志愿/通知/其他；title 是 14 字以内的事项名（不能照抄原文）；` +
     `summary 一句话 40 字内；detail 100-200 字；deadline 为 YYYY-MM-DD HH:mm 或 null。` +
     (store.settings.termStart ? `本学期第一周周一是 ${store.settings.termStart}，「第 N 周」要换算成具体日期。` : '') +
     `\n聊天、问候、接龙、表情包、纯文件名、已过截止时间的事项一律不要输出；同一件事在多群转发只写一条，group 填最早出现的群。\n` +
     `整理完调用 submit_notices 写回。\n`;
+  if (packed.overBudget) head += `有 ${packed.overBudget} 条消息超出单群字符预算。\n`;
   if (failed.length) {
     head += `\n⚠️ 以下来源这次读取失败（不要据此判断它们没有通知）：\n${failed.slice(0, 10).join('\n')}\n`;
   }

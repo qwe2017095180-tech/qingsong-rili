@@ -40,6 +40,7 @@ fi
 clang -O2 -fobjc-arc ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} \
   -framework Cocoa \
   -framework WebKit \
+  -framework UserNotifications \
   "$OBJC_SRC" \
   -o "$OUT_APP/Contents/MacOS/QingsongRili"
 

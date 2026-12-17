@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 
 if exist "%~dp0desktop\node_modules\.bin\electron.cmd" (
-  start "" /B "%~dp0desktop\node_modules\.bin\electron.cmd" "%~dp0desktop"
+  start "" /B "%~dp0desktop\node_modules\.bin\electron.cmd" "%~dp0desktop" %*
   exit /b 0
 )
 

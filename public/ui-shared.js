@@ -1,5 +1,85 @@
 // 公共 UI 组件与弹窗队列（供 app.js / setup.js / update.js 共用，消除重复渲染逻辑）
 
+const Theme = (() => {
+  const DEFAULT = '#3b87d6';
+  const KEY = 'themeColor';
+  const PALETTE = [
+    ['轻松蓝', DEFAULT], ['晴空青', '#1f9aa8'], ['森野绿', '#2f9e6f'], ['暖阳橙', '#d97b29'],
+    ['珊瑚粉', '#dc5d78'], ['暮光紫', '#6e6be8'], ['绛莓红', '#c94a4a'], ['石墨灰', '#4f5966'],
+  ];
+  const isValid = (value) => typeof value === 'string' && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value);
+  const normalize = (value) => isValid(value) ? value.toLowerCase() : DEFAULT;
+  const rgb = (hex) => hex.slice(1).match(/../g).map((x) => parseInt(x, 16));
+  const mix = (color, target, amount) => color.map((c, i) => Math.round(c + (target[i] - c) * amount));
+  const css = (color) => `rgb(${color.join(', ')})`;
+  const white = [255, 255, 255];
+  const black = [0, 0, 0];
+  const darkInk = rgb('#1b1f24');
+  const textWeights = [0.2126, 0.7152, 0.0722];
+  let appliedColor;
+  const luminance = (channels) => channels.reduce((total, channel, i) => {
+    const c = channel / 255;
+    return total + textWeights[i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const inkOn = (color) => {
+    const l = luminance(color);
+    return 1.05 / (l + 0.05) >= (l + 0.05) / (luminance(darkInk) + 0.05) ? '#fff' : '#1b1f24';
+  };
+
+  function apply(value, { persist = false } = {}) {
+    const hex = normalize(value);
+    if (persist) {
+      try { if (localStorage.getItem(KEY) !== hex) localStorage.setItem(KEY, hex); } catch {}
+    }
+    if (hex === appliedColor) return;
+    const color = rgb(hex);
+    const deep = mix(color, black, 0.18);
+    const onLight = mix(color, white, 0.81);
+    const backdrop = Math.min(luminance(rgb('#f4f1f1')), luminance(onLight));
+    let text = color;
+    for (let amount = 0.1; (backdrop + 0.05) / (luminance(text) + 0.05) < 4.5; amount += 0.1) {
+      text = mix(color, black, amount);
+    }
+    const tint = (amount) => css(mix(color, white, 1 - amount));
+    const vars = {
+      'primary': hex,
+      'primary-rgb': color.join(', '),
+      'primary-deep': css(deep),
+      'primary-soft': tint(0.11),
+      'primary-soft-strong': tint(0.16),
+      'primary-panel': tint(0.09),
+      'primary-feedback': tint(0.10),
+      'primary-badge': tint(0.19),
+      'primary-faint': tint(0.06),
+      'primary-edge': tint(0.24),
+      'primary-ann-edge': tint(0.28),
+      'primary-outline': tint(0.20),
+      'primary-text': css(text),
+      'primary-text-deep': css(mix(text, black, 0.16)),
+      'primary-link': css(text),
+      'primary-focus': css(text),
+      'primary-focus-edge': tint(0.30),
+      'primary-control-accent': hex,
+      'primary-progress': `linear-gradient(90deg, ${css(mix(color, white, 0.48))}, ${hex})`,
+      'primary-link-rule': `rgba(${text.join(', ')}, 0.3)`,
+      'primary-ink': inkOn(color),
+      'primary-ink-hover': inkOn(deep),
+    };
+    const style = document.documentElement.style;
+    for (const [name, value] of Object.entries(vars)) {
+      if (hex === DEFAULT) style.removeProperty(`--${name}`);
+      else style.setProperty(`--${name}`, value);
+    }
+    appliedColor = hex;
+  }
+
+  addEventListener('storage', (event) => {
+    if (event.key === KEY && !document.getElementById('settingsDialog')?.open) apply(event.newValue);
+  });
+
+  return { DEFAULT, PALETTE, isValid, normalize, apply };
+})();
+
 const ModalQueue = (() => {
   const pending = new Map();
   let timer = null;

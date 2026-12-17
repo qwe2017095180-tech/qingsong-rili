@@ -102,6 +102,8 @@ test('organizeByOpenAI retries without response_format on 400 and skips it for r
   });
   assert.equal(out, '{"ok":true}');
   assert.equal(seenBodies.length, 2);
+  assert.equal(seenBodies[0].body.model, 'deepseek-flash');
+  assert.deepEqual(seenBodies[0].body.thinking, { type: 'disabled' });
   assert.ok(seenBodies[0].body.response_format);
   assert.equal(seenBodies[1].body.response_format, undefined);
 
@@ -117,6 +119,22 @@ test('organizeByOpenAI retries without response_format on 400 and skips it for r
   });
   assert.equal(seenBodies[0].response_format, undefined);
   assert.equal(seenBodies[0].temperature, undefined);
+  assert.equal(seenBodies[0].model, 'deepseek-flash');
+  assert.deepEqual(seenBodies[0].thinking, { type: 'enabled' });
+});
+
+test('keeps an explicitly named DeepSeek relay model and its original request shape', async () => {
+  await organizeByOpenAI({
+    prompt: 'hello',
+    settings: { aiProvider: 'deepseek', apiBaseUrl: 'http://127.0.0.1:44321/v1', apiModel: 'deepseek-chat' },
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'http://127.0.0.1:44321/v1/chat/completions');
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, 'deepseek-chat');
+      assert.equal(body.thinking, undefined);
+      return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+    },
+  });
 });
 
 test('prepareFunTranscript preserves banter, merges same-minute turns, and drops XML noise', () => {

@@ -25,16 +25,18 @@ cp "$ROOT"/server.mjs "$ROOT"/mcp-server.mjs "$ROOT"/wb-bridge.mjs "$ROOT"/versi
 cp "$ROOT"/start.command "$ROOT"/workbuddy-login.command "$ROOT"/INSTALL_FOR_AI.md "$ROOT"/README.md "$OUT"/
 chmod +x "$OUT/start.command" "$OUT/workbuddy-login.command"
 
-for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs update.mjs; do
+for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs update.mjs scheduler.mjs reminders.mjs extract-strength.mjs theme-color.mjs relay.mjs relay-crypto.mjs deadline-resolver.mjs; do
   cp "$ROOT/lib/$f" "$OUT/lib/"
 done
+mkdir -p "$OUT/relay"
+cp "$ROOT/relay/server.mjs" "$OUT/relay/"
 cp "$ROOT"/public/* "$OUT/public/"
 
 cp "$ROOT/tools/list_sessions.py" "$ROOT/tools/find_images.py" "$ROOT/tools/ocr.swift" \
    "$ROOT/tools/build-mac-app.sh" "$ROOT/tools/sqlcipher-arm64.sh" "$OUT/tools/"
 chmod +x "$OUT/tools/list_sessions.py" "$OUT/tools/build-mac-app.sh" "$OUT/tools/sqlcipher-arm64.sh"
 
-cp "$ROOT/desktop/main.js" "$ROOT/desktop/package.json" "$ROOT/desktop/package-lock.json" "$ROOT/desktop/README.md" "$OUT/desktop/"
+cp "$ROOT/desktop/main.js" "$ROOT/desktop/auto-launch.cjs" "$ROOT/desktop/package.json" "$ROOT/desktop/package-lock.json" "$ROOT/desktop/README.md" "$OUT/desktop/"
 cp "$ROOT/desktop/macos/QingsongApp.m" "$OUT/desktop/macos/"
 cp "$ROOT/desktop/build/icon.png" "$OUT/desktop/build/"
 

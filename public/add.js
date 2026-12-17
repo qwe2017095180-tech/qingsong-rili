@@ -18,7 +18,7 @@ const addUI = {
 
   open() {
     if (addUI.saving) return;
-    if ($('settingsDialog')?.open) closeSettings();
+    if ($('settingsDialog')?.open && !closeSettings()) return;
     if (!$('drawer').hidden) closeDetail();
     if (typeof closeAnnouncements === 'function') closeAnnouncements();
     $('directAgenda').reset();
