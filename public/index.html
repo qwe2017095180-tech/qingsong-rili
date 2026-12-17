@@ -198,7 +198,7 @@
         <div class="wizard-card-head">
           <div>
             <div class="wizard-card-title">本机微信读取环境体检</div>
-            <div class="wizard-card-desc">只在本机只读微信数据库，不登录微信、不模拟客户端、不上传原始聊天。</div>
+            <div class="wizard-card-desc">仅在本机以只读方式读取微信数据库，不登录微信、不模拟客户端。AI 处理方式见下一步。</div>
           </div>
           <button type="button" class="btn primary" id="testWechatBtn">实测读取微信</button>
         </div>
@@ -292,6 +292,7 @@
         <div class="setup-label">选择模型渠道商</div>
         <div class="provider-grid" id="setupProviderGrid"></div>
         <div class="provider-tip" id="setupProviderTip"></div>
+        <p class="setup-privacy"><strong>消息如何处理：</strong>如果 AI 接口在本机以外，整理时会把所选群聊的部分消息文本或手动粘贴的通知发给该接口处理。请先确认你愿意把这些内容交给该服务。</p>
         <div class="deepseek-guide" id="setupDeepseekGuide">
           <div class="deepseek-guide-title">DeepSeek 账号快速接入（2 步完成）</div>
           <div class="deepseek-guide-desc">DeepSeek 官方 API 使用开放平台 Key 鉴权，在网页内同样支持微信扫码登录，创建一次 Key 粘贴回来即可长期使用：</div>
@@ -321,11 +322,12 @@
             <input class="s-input" id="setupApiBaseUrl" style="width:100%" placeholder="https://api.deepseek.com" />
           </div>
         </details>
-        <p class="setup-privacy">🔒 API Key 仅保存在本机 <code>data/settings.json</code>，不会上传到任何第三方服务器。</p>
+        <p class="setup-privacy">🔒 API Key 保存在本机 <code>data/settings.json</code>，调用接口时用于鉴权。</p>
       </div>
       <div id="setupAccountPane" class="setup-pane" hidden>
         <div class="account-box">
           <div class="account-status" id="setupWorkbuddyStatus">正在检测本机 WorkBuddy 命令行…</div>
+          <p class="setup-privacy">整理时，待整理文本会交给 WorkBuddy，实际处理位置取决于 WorkBuddy 的配置。</p>
           <ol class="account-steps">
             <li>点击下方按钮打开本机登录终端。</li>
             <li>在终端中输入 <code>/login</code> 并回车，按提示在浏览器完成账号授权。</li>
