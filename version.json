@@ -1,7 +1,7 @@
 {
-  "version": "1.4.3",
+  "version": "1.4.4",
   "releasedAt": "2026-12-17",
-  "notes": "全面适配 v1.4.x 到 macOS 原生桌面版：补齐菜单栏完整托盘控制与开机自启、修复后台常驻日志管道阻塞与通知空值崩溃、补全 Liquid Glass 毛玻璃前缀、统一跨平台加密压缩字节与单测全绿。",
+  "notes": "修复校园网共用 IP 触发 ntfy.sh 429 限流导致手机同步失败：默认切换至更稳定的 ntfy.tedomum.fr 并新增一键切换备用中继，中继快照精简旧归档大幅减少分片与配额占用，连接后自动预热离线快照。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }

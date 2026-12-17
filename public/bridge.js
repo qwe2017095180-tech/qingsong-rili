@@ -38,8 +38,16 @@ function mountPhoneSettings(root, notify) {
     for (const key of flags) $(key).checked = key === 'bridgeEnabled' ? s.enabled : key === 'bridgeRelayEnabled' ? s.relayEnabled : s[key];
     $('relay').dataset.state = s.relayStatus;
     $('relay').textContent = '跨网加密通道 · ' + labels[s.relayStatus];
+    $('seen').classList.toggle('is-error', Boolean(s.relayError));
     $('seen').textContent = s.relayError || '校园网 / 4G / 5G' + (s.lastPhoneSeenAt ? ' · 手机最近在线 ' + when(s.lastPhoneSeenAt) : '');
-    if (s.lastPhoneVersion) $('seen').textContent += ' · v' + s.lastPhoneVersion;
+    if (s.lastPhoneVersion && !s.relayError) $('seen').textContent += ' · v' + s.lastPhoneVersion;
+    if (s.relayError && /429/.test(s.relayError)) {
+      const adv = root.querySelector('details.advanced');
+      if (adv && !adv.dataset.autoOpened) { adv.open = true; adv.dataset.autoOpened = '1'; }
+    }
+    for (const btn of root.querySelectorAll('[data-relay-preset]')) {
+      btn.classList.toggle('on', btn.dataset.relayPreset === s.relayUrl);
+    }
     $('lan').dataset.state = s.listening ? 'connected' : 'disabled';
     $('lan').textContent = '局域网直连 · ' + (s.listening ? '正在监听 ' : '未开启 · ') + s.port;
     $('local').textContent = s.lastError || (s.lastClientAt ? '最近直连 ' + when(s.lastClientAt) : '同一 Wi-Fi 下可直接同步');
@@ -70,7 +78,7 @@ function mountPhoneSettings(root, notify) {
     } catch (error) { feedback(error.message); }
   }
 
-  async function save(data, path = 'settings') {
+  async function save(data, path = 'settings', doneMessage) {
     const id = ++revision;
     try {
       const s = await request(path, data);
@@ -81,7 +89,7 @@ function mountPhoneSettings(root, notify) {
           $('externalPushUrl').value = s.externalPushUrl;
         }
       }
-      feedback(path === 'settings' ? '设置已保存' : '重置成功，请重新配对');
+      feedback(doneMessage || (path === 'settings' ? '设置已保存' : '重置成功，请重新配对'));
     } catch (error) { feedback(error.message); await refresh(); }
   }
 
@@ -89,6 +97,13 @@ function mountPhoneSettings(root, notify) {
   $('phonePushDays').onchange = e => save({ phonePushDays: e.target.value });
   $('add').onclick = () => info && save({ phonePushTimes: [...info.phonePushTimes, $('time').value] });
   $('save').onclick = () => save({ bridgeRelayUrl: $('bridgeRelayUrl').value.trim(), externalPushUrl: $('externalPushUrl').value.trim() });
+  for (const btn of root.querySelectorAll('[data-relay-preset]')) {
+    btn.onclick = () => {
+      const url = btn.dataset.relayPreset;
+      $('bridgeRelayUrl').value = url;
+      save({ bridgeRelayUrl: url }, 'settings', '已切换中继服务器，请用手机重新扫码配对');
+    };
+  }
   $('copy').onclick = async () => {
     try { await navigator.clipboard.writeText(info.pairingUri); feedback('配对口令已复制'); }
     catch { feedback('无法复制，请用手机扫码'); }

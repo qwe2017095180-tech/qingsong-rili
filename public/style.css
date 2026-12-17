@@ -1874,6 +1874,9 @@ body.in-settings {
 .channels [data-state=connected]::before { background: #30b458; }
 .channels [data-state=error]::before { background: #cf5a5a; }
 #phonePane #qr svg { display: block; width: 184px; }
+#phonePane #seen.is-error { color: #cf5a5a; font-weight: 500; }
+#phonePane .relay-presets { margin: 8px 0 4px; }
+#phonePane .relay-presets .on { background: var(--primary-soft); color: var(--primary-text); border-color: var(--primary); }
 #phonePane .switch + .chips { padding-top: 16px; }
 #phonePane .advanced input { width: min(65%, 460px); }
 #phonePane summary { font-weight: 600; }

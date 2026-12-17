@@ -150,6 +150,18 @@ test('429 retry preserves ciphertext, headers and publication order', async () =
   client.stop();
 });
 
+test('42908 daily quota fails fast with actionable message', async () => {
+  let calls = 0;
+  const client = new RelayClient({ secret, fetchImpl: async () => {
+    calls++;
+    return new Response(JSON.stringify({ code: 42908, http: 429, error: 'limit reached: daily message quota reached' }),
+      { status: 429, headers: { 'Retry-After': '9000' } });
+  } });
+  await assert.rejects(() => client.publishToPhone({ type: 'pong' }), /今日额度已用完.*切换备用中继/);
+  assert.equal(calls, 1);
+  client.stop();
+});
+
 test('self-hosted mailbox enforces TTL, count, body and topic limits', async t => {
   const relay = createRelayServer({ ttl: 500, maxMessages: 2, maxTopics: 1 }).listen(0, '127.0.0.1');
   await once(relay, 'listening');

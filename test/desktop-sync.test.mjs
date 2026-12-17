@@ -278,7 +278,7 @@ test('bridge settings reject untrusted origin and malformed values without parti
   const info = await api('/api/bridge/info');
   assert.equal(info.enabled, false);
   assert.deepEqual(info.phonePushTimes, ['08:30', '20:30']);
-  assert.equal(info.relayUrl, 'https://ntfy.sh');
+  assert.equal(info.relayUrl, 'https://ntfy.tedomum.fr');
   assert.equal(info.relayStatus, 'disabled');
 });
 

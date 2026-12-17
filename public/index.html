@@ -146,8 +146,13 @@
     <summary>高级设置</summary>
     <p>局域网地址　<span id="lanInfo"></span></p>
     <div class="chips">配对码 <b id="token"></b><button id="reset" class="btn ghost">重置配对码</button></div>
-    <label>中继服务器<input class="s-input" type="url" id="bridgeRelayUrl" placeholder="https://ntfy.sh"></label>
-    <p>更换中继地址后请重新配对。电脑需保持运行。</p>
+    <label>中继服务器<input class="s-input" type="url" id="bridgeRelayUrl" placeholder="https://ntfy.tedomum.fr"></label>
+    <div class="chips relay-presets" aria-label="快捷中继服务器">
+      <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.tedomum.fr">ntfy.tedomum.fr（推荐）</button>
+      <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.envs.net">ntfy.envs.net（备用）</button>
+      <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.sh">ntfy.sh（校园网易限流）</button>
+    </div>
+    <p>若遇到 429 限流可点击上方一键切换备用中继，更换后请用手机重新扫码配对。</p>
     <label>外部 Webhook 地址<input class="s-input" id="externalPushUrl" type="password" autocomplete="off" placeholder="可选，建议使用 HTTPS"></label>
     <p>外部服务会收到明文标题和摘要，可能包含日程名称与截止时间。请仅使用可信地址。</p>
     <button id="save" class="btn primary">保存地址</button>

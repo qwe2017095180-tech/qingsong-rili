@@ -43,6 +43,9 @@ hr {border:0;border-top:1px solid var(--line);margin:20px 0}
 #next {border-radius:10px;padding:12px;background:var(--primary-panel);color:var(--primary-text);margin:18px 0}
 #feedback {position:fixed;bottom:24px;left:50%;transform:translateX(-50%);border-radius:14px;background:var(--ink);color:white;padding:12px 20px;z-index:5}
 #feedback:empty {display:none}
+#seen.is-error {color:var(--rose);font-weight:500}
+.relay-presets {display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 4px}
+.relay-presets button.on {background:var(--primary-soft);color:var(--primary-text);border-color:var(--primary)}
 .advanced input:not([type=checkbox]) {width:65%}
 @media(max-width:730px){.grid{grid-template-columns:1fr} section{padding:18px}.advanced label{flex-wrap:wrap}}
 </style>
@@ -77,8 +80,13 @@ hr {border:0;border-top:1px solid var(--line);margin:20px 0}
 </div>
 <details class="advanced"><summary>进阶设置 · 中继服务器与外部提醒</summary>
 <label>启用跨网加密通道<input type="checkbox" id="bridgeRelayEnabled"></label>
-<label>中继服务器<input type="url" id="bridgeRelayUrl" placeholder="https://ntfy.sh"></label>
-<p>默认使用 https://ntfy.sh，也可自建 relay/server.mjs。更换地址后请重新配对。中继只接收加密日程，电脑需保持运行。</p>
+<label>中继服务器<input type="url" id="bridgeRelayUrl" placeholder="https://ntfy.tedomum.fr"></label>
+<div class="relay-presets" aria-label="快捷中继服务器">
+  <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.tedomum.fr">ntfy.tedomum.fr（推荐）</button>
+  <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.envs.net">ntfy.envs.net（备用）</button>
+  <button type="button" class="btn ghost mirror-chip" data-relay-preset="https://ntfy.sh">ntfy.sh（校园网易限流）</button>
+</div>
+<p>默认使用 https://ntfy.tedomum.fr（校园网更稳定），如遇 429 限流可一键切换备用中继，也可自建 relay/server.mjs。更换地址后请用手机重新扫码配对。</p>
 <label>外部推送地址<input id="externalPushUrl" type="password" autocomplete="off" placeholder="可选 · Bark / ntfy / JSON Webhook"></label>
 <p>选填后，第三方会收到明文标题和简短摘要，可能包含日程名称与截止时间。请先脱敏，仅使用可信 HTTPS 地址。</p>
 <button id="save" class="btn primary">保存地址</button>

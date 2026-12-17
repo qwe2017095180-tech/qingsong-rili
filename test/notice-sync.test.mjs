@@ -55,3 +55,22 @@ test('v2.1 relay accepts legacy v2, isolates missing IDs, orders changes and per
   assert.deepEqual(syncRequest({ deleteIds: [b] }).deletedIds, [b]);
   assert.equal(changed, 2);
 });
+
+test('relaySnapshotNotices keeps all active notices and caps archived notices to recent 20', async () => {
+  const { relaySnapshotNotices } = await import('../lib/bridge.mjs');
+  const active = Array.from({ length: 25 }, (_, i) => ({
+    id: `act-${i}`, title: `待办 ${i}`, status: i % 2 ? 'todo' : 'new', detail: 'x'.repeat(200), createdAt: 1000 + i,
+  }));
+  const archived = Array.from({ length: 35 }, (_, i) => ({
+    id: `arc-${i}`, title: `归档 ${i}`, status: i % 3 ? 'done' : 'skip', detail: 'y'.repeat(200),
+    createdAt: 1000 + i, archivedAt: 2000 + i,
+  }));
+  const snap = relaySnapshotNotices([...active, ...archived]);
+  assert.equal(snap.filter(n => n.status === 'todo' || n.status === 'new').length, 25);
+  const keptArchived = snap.filter(n => n.status === 'done' || n.status === 'skip');
+  assert.equal(keptArchived.length, 20);
+  assert.ok(keptArchived.some(n => n.id === 'arc-34'));
+  assert.ok(!keptArchived.some(n => n.id === 'arc-0'));
+  assert.equal(snap.find(n => n.id === 'act-0').detail.length, 200);
+  assert.equal(snap.find(n => n.id === 'arc-34').detail.length, 120);
+});
