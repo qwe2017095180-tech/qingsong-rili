@@ -16,7 +16,7 @@ import {
   prepareFunTranscript,
   summarizeFunWithModel,
 } from '../lib/fun-summary.mjs';
-import { checkMacWechatAccess, wechatDiagnostics } from '../lib/wechat.mjs';
+import { checkMacWechatAccess, runWechatPython, wechatDiagnostics } from '../lib/wechat.mjs';
 import { detectLocalAgents, cleanLaunchEnv } from '../lib/agents.mjs';
 
 test('defaults to DeepSeek and triggers onboarding when unconfigured', () => {
@@ -296,6 +296,51 @@ test('wechatDiagnostics reports structured checks without exposing key contents'
   assert.equal(typeof diag.checks.pythonVenv, 'boolean');
   assert.equal(typeof diag.checks.keyFile, 'boolean');
   assert.equal(typeof diag.checks.queryScript, 'boolean');
+});
+
+test('custom/mock WECHAT_DECRYPT_DIR runs Python without a preflight macOS FDA probe', async () => {
+  let probed = false;
+  const result = await runWechatPython(['mock-query.py'], {
+    platform: 'darwin',
+    execImpl: async () => ({ stdout: '{"ok":true,"chats":[{"wxid":"mock"}]}' }),
+    accessCheck: () => {
+      probed = true;
+      return { status: 'permission_denied', needsFullDiskAccess: true, path: '/real/xwechat_files' };
+    },
+  });
+  assert.deepEqual(result, { ok: true, chats: [{ wxid: 'mock' }] });
+  // 自定义目录成功时绝不能被真实容器的 TCC 状态拦截。
+  assert.equal(probed, false);
+});
+
+for (const stderr of [
+  'PermissionError: [Errno 1] Operation not permitted',
+  'FileNotFoundError: 未找到 WeChat 数据目录',
+]) {
+  test(`macOS Python failure (${stderr.split(':')[0]}) surfaces actionable FDA error`, async () => {
+    await assert.rejects(
+      runWechatPython(['mock-query.py'], {
+        platform: 'darwin',
+        execImpl: async () => { throw Object.assign(new Error('Command failed'), { stderr }); },
+        accessCheck: () => ({ status: 'permission_denied', needsFullDiskAccess: true, path: '/real/xwechat_files' }),
+      }),
+      (error) => error.code === 'MACOS_FDA_REQUIRED' && error.needsFullDiskAccess === true
+        && error.path === '/real/xwechat_files',
+    );
+  });
+}
+
+test('macOS Python failure without a TCC denial keeps the concise underlying error', async () => {
+  await assert.rejects(
+    runWechatPython(['mock-query.py'], {
+      platform: 'darwin',
+      execImpl: async () => {
+        throw Object.assign(new Error('Command failed'), { stderr: 'FileNotFoundError: 未找到 WeChat 数据目录' });
+      },
+      accessCheck: () => ({ status: 'not_found', needsFullDiskAccess: false, path: '/other' }),
+    }),
+    (error) => error.code !== 'MACOS_FDA_REQUIRED' && /FileNotFoundError/.test(error.message),
+  );
 });
 
 test('detectLocalAgents finds agents dynamically on any macOS or Windows machine', (t) => {

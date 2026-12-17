@@ -2,48 +2,90 @@
 #import <WebKit/WebKit.h>
 #import <UserNotifications/UserNotifications.h>
 
-@interface QingsongAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate>
+#pragma mark - JSON value helpers
+
+// 服务端 JSON 里的可选字段可能是 NSNull，直接强转或调用字符串方法会抛
+// NSInvalidArgumentException。所有跨进程字段统一走这里的类型守卫。
+static NSString *QSStringValue(id value) {
+    if ([value isKindOfClass:NSString.class]) return value;
+    if ([value isKindOfClass:NSNumber.class]) return [value stringValue];
+    return nil;
+}
+
+static NSDictionary *QSDictionaryValue(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+static NSNumber *QSNumberValue(id value) {
+    if ([value isKindOfClass:NSNumber.class]) return value;
+    if ([value isKindOfClass:NSString.class]) {
+        NSNumberFormatter *formatter = [[NSNumberFormatter alloc] init];
+        formatter.numberStyle = NSNumberFormatterDecimalStyle;
+        return [formatter numberFromString:value];
+    }
+    return nil;
+}
+
+static BOOL QSBoolValue(id value, BOOL fallback) {
+    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : fallback;
+}
+
+static NSError *QSError(NSString *message) {
+    return [NSError errorWithDomain:@"QingsongRili" code:-1 userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+@interface QingsongAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSTask *serverTask;
-@property (nonatomic, assign) BOOL ownsServer;
+@property (nonatomic, strong) NSPipe *serverPipe;
+@property (nonatomic, strong) NSFileHandle *serverLogHandle;
 @property (nonatomic, strong) NSURL *serverURL;
 @property (nonatomic, copy) NSString *projectDir;
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenu *trayMenu;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, copy) NSDictionary *lastPrefs;
+@property (nonatomic, copy) NSDictionary *desktopState;
 @property (nonatomic, copy) NSDictionary *pendingNavigation;
 @property (nonatomic, strong) NSMutableSet<NSString *> *inFlight;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *delivered;
+@property (nonatomic, strong) NSMutableArray *authWaiters;
 @property (nonatomic, copy) NSString *launchError;
+@property (nonatomic) BOOL authRequestInFlight;
 @property (nonatomic, copy) NSString *notifyError;
-@property (nonatomic) BOOL silent, closeToTray, autoLaunchApplied, prefsPending, queuePending, pageReady;
+@property (nonatomic, copy) NSString *traySignature;
+@property (nonatomic) BOOL ownsServer, quitting, silent, closeToTray, autoLaunchApplied;
+@property (nonatomic) BOOL prefsPending, queuePending, statePending, pageReady, trayMenuOpen;
 @end
 
 @implementation QingsongAppDelegate
 
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+- (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
     self.projectDir = [self resolveProjectDir];
     self.closeToTray = YES;
+    self.desktopState = @{};
     NSArray *args = NSProcessInfo.processInfo.arguments;
     self.silent = [args containsObject:@"--silent"] || [args containsObject:@"--hidden"] || [args containsObject:@"--autostart-silent"];
     self.inFlight = [NSMutableSet set];
     self.delivered = [NSMutableDictionary dictionary];
+    self.authWaiters = [NSMutableArray array];
     [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+
     [self setupMenu];
+    [self setupStatusItem];
     [self probeWechatContainerAccess];
-    self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    self.statusItem.button.image = [NSImage imageWithSystemSymbolName:@"calendar" accessibilityDescription:@"轻松日程"];
-    self.statusItem.button.toolTip = @"轻松日程";
-    NSMenu *trayMenu = [[NSMenu alloc] init];
-    for (NSArray *item in @[@[@"打开轻松日程", @"showMainWindow"], @[@"立即整理", @"organizeNow"], @[@"退出轻松日程", @"quitApp"]]) {
-        NSMenuItem *entry = [trayMenu addItemWithTitle:item[0] action:NSSelectorFromString(item[1]) keyEquivalent:@""];
-        entry.target = self;
-    }
-    self.statusItem.menu = trayMenu;
+
+    NSNotificationCenter *workspaceCenter = NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspaceCenter addObserver:self selector:@selector(systemDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    // 对齐 Windows powerMonitor.on('unlock-screen', wake)：锁屏解锁后立即补跑错过的整理。
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(systemDidWake:)
+                                                             name:@"com.apple.screenIsUnlocked"
+                                                           object:nil
+                                               suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+
     if (self.silent) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     else [self showMainWindow];
-    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
     [self bootstrapServer];
 }
 
@@ -56,25 +98,30 @@
     });
 }
 
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
-    if (!flag) {
-        [self showMainWindow];
-    }
+- (BOOL)applicationShouldHandleReopen:(__unused NSApplication *)sender hasVisibleWindows:(__unused BOOL)flag {
+    // 无论窗口被最小化、关闭到托盘还是隐藏，Dock 点击都应一键唤出。
+    [self showMainWindow];
     return YES;
 }
 
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(__unused NSApplication *)sender {
     return !self.closeToTray;
 }
 
-- (void)applicationWillTerminate:(NSNotification *)notification {
+- (void)applicationWillTerminate:(__unused NSNotification *)notification {
+    self.quitting = YES;
     [self.pollTimer invalidate];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [self stopOwnedServer];
 }
 
 #pragma mark - Window & Menu
-- (void)quitApp { [NSApp terminate:nil]; }
+
+- (void)quitApp {
+    self.quitting = YES;
+    [NSApp terminate:nil];
+}
 
 - (void)showMainWindow {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -98,8 +145,8 @@
     return NO;
 }
 
-- (void)windowDidBecomeKey:(NSNotification *)note { [self hello]; }
-- (void)windowDidResignKey:(NSNotification *)note { [self hello]; }
+- (void)windowDidBecomeKey:(__unused NSNotification *)note { [self hello]; }
+- (void)windowDidResignKey:(__unused NSNotification *)note { [self hello]; }
 
 - (void)api:(NSString *)route body:(NSDictionary *)body completion:(void (^)(NSDictionary *))completion {
     if (!self.serverURL) { if (completion) completion(nil); return; }
@@ -137,62 +184,309 @@
     }];
 }
 
+- (void)sendDigestNow {
+    [self api:@"/api/bridge/digest-now" body:@{} completion:nil];
+}
+
+#pragma mark - LaunchAgent
+
 - (void)syncPrefs:(NSDictionary *)prefs {
-    BOOL enabled = [prefs[@"autoLaunch"] boolValue], silent = [prefs[@"silentLaunch"] boolValue];
-    self.closeToTray = [prefs[@"closeToTray"] boolValue];
-    BOOL changed = self.lastPrefs
-        ? enabled != [self.lastPrefs[@"autoLaunch"] boolValue] || (enabled && silent != [self.lastPrefs[@"silentLaunch"] boolValue])
-        : enabled || [prefs[@"autoLaunchRevision"] boolValue];
+    if (![prefs isKindOfClass:NSDictionary.class]) return;
+    BOOL enabled = QSBoolValue(prefs[@"autoLaunch"], NO);
+    BOOL silent = QSBoolValue(prefs[@"silentLaunch"], NO);
+    // closeToTray 缺失或为 NSNull 时按 Windows 默认值 YES 处理。
+    self.closeToTray = QSBoolValue(prefs[@"closeToTray"], YES);
+
+    BOOL firstLoad = self.lastPrefs == nil;
+    BOOL changed = firstLoad
+        ? (enabled || QSBoolValue(prefs[@"autoLaunchRevision"], NO))
+        : (enabled != QSBoolValue(self.lastPrefs[@"autoLaunch"], NO)
+            || (enabled && silent != QSBoolValue(self.lastPrefs[@"silentLaunch"], NO)));
     self.lastPrefs = prefs;
+    [self updateTrayStatus];
     if (!changed) return;
+
+    NSString *execPath = NSBundle.mainBundle.executablePath;
+    if (!execPath.length) {
+        self.launchError = @"无法获取应用可执行文件路径，开机自启未生效";
+        self.autoLaunchApplied = NO;
+        [self hello];
+        return;
+    }
+
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents"];
     NSString *label = @"com.qingsong.rili.desktop";
     NSString *file = [dir stringByAppendingPathComponent:[label stringByAppendingString:@".plist"]];
     NSError *error = nil;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (enabled) {
-        NSMutableArray *args = [NSMutableArray arrayWithObject:NSBundle.mainBundle.executablePath];
+        NSMutableArray *args = [NSMutableArray arrayWithObject:execPath];
         if (silent) [args addObject:@"--silent"];
-        NSDictionary *plist = @{@"Label": label, @"ProgramArguments": args, @"RunAtLoad": @YES};
+        NSDictionary *plist = @{
+            @"Label": label,
+            @"ProgramArguments": args,
+            @"RunAtLoad": @YES,
+            // Aqua 限定在图形登录会话内，Interactive 避免被系统当作后台守护进程降权。
+            @"LimitLoadToSessionType": @"Aqua",
+            @"ProcessType": @"Interactive",
+        };
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
-        if (data && [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error])
+        if (data && [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
             [data writeToFile:file options:NSDataWritingAtomic error:&error];
-    } else if ([fm fileExistsAtPath:file]) { [fm removeItemAtPath:file error:&error]; }
-    self.launchError = error.localizedDescription;
-    if (!error) self.autoLaunchApplied = enabled;
+        }
+    } else if ([fm fileExistsAtPath:file]) {
+        [fm removeItemAtPath:file error:&error];
+    }
+    self.launchError = error ? error.localizedDescription : nil;
+    self.autoLaunchApplied = !error && enabled;
     [self hello];
+}
+
+#pragma mark - Status item / tray menu
+
+- (void)setupStatusItem {
+    self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"calendar" accessibilityDescription:@"轻松日程"];
+    image.template = YES;
+    self.statusItem.button.image = image;
+    self.statusItem.button.toolTip = @"轻松日程";
+    self.trayMenu = [[NSMenu alloc] initWithTitle:@"轻松日程"];
+    self.trayMenu.delegate = self;
+    self.trayMenu.autoenablesItems = NO;
+    self.statusItem.menu = self.trayMenu;
+    [self rebuildTrayMenuForce:YES];
+}
+
+- (NSString *)statusLine {
+    NSDictionary *runState = QSDictionaryValue(self.desktopState[@"state"]);
+    if (QSBoolValue(runState[@"running"], NO)) return @"正在整理中…";
+    NSDictionary *scheduler = QSDictionaryValue(self.desktopState[@"scheduler"]);
+    NSString *status = QSStringValue(scheduler[@"status"]);
+    if ([status isEqualToString:@"no_groups"]) return @"等待选择通知群";
+    if ([status isEqualToString:@"backend_not_ready"]) return @"等待配置 AI 渠道";
+    if ([status isEqualToString:@"grace"]) return @"唤醒后即将补跑";
+    NSDictionary *pendingRetry = QSDictionaryValue(scheduler[@"pendingRetry"]);
+    NSNumber *nextAt = QSNumberValue(pendingRetry[@"nextRetryAt"]);
+    BOOL isRetry = nextAt != nil;
+    if (!nextAt) nextAt = QSNumberValue(scheduler[@"nextRunAt"]);
+    if (!nextAt || nextAt.doubleValue <= 0) return @"未设置自动整理";
+    // 服务端时间戳统一是毫秒。
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:nextAt.doubleValue / 1000.0];
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    formatter.dateFormat = @"M月d日 HH:mm";
+    return [NSString stringWithFormat:@"%@%@", isRetry ? @"下次重试 " : @"下次整理 ", [formatter stringFromDate:date]];
+}
+
+- (BOOL)isOrganizing {
+    return QSBoolValue(QSDictionaryValue(self.desktopState[@"state"])[@"running"], NO);
+}
+
+- (NSString *)relayStatus {
+    return QSStringValue(QSDictionaryValue(self.desktopState[@"bridge"])[@"relayStatus"]);
+}
+
+- (NSString *)traySignatureString {
+    NSString *relay = [self relayStatus] ?: @"";
+    BOOL digestEnabled = relay.length > 0 && ![relay isEqualToString:@"disabled"];
+    return [NSString stringWithFormat:@"%@|%d|%d|%@|%d|%d|%d",
+        [self statusLine], [self isOrganizing] ? 1 : 0, digestEnabled ? 1 : 0, relay,
+        QSBoolValue(self.lastPrefs[@"autoLaunch"], NO) ? 1 : 0,
+        QSBoolValue(self.lastPrefs[@"silentLaunch"], NO) ? 1 : 0,
+        QSBoolValue(self.lastPrefs[@"closeToTray"], YES) ? 1 : 0];
+}
+
+- (NSMenuItem *)addTrayItem:(NSMenu *)menu title:(NSString *)title action:(SEL)action enabled:(BOOL)enabled {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = action ? self : nil;
+    item.enabled = enabled;
+    [menu addItem:item];
+    return item;
+}
+
+- (NSMenuItem *)trayCheckbox:(NSString *)title key:(NSString *)key {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(togglePref:) keyEquivalent:@""];
+    item.target = self;
+    item.representedObject = key;
+    BOOL defaultValue = [key isEqualToString:@"closeToTray"];
+    item.state = QSBoolValue(self.lastPrefs[key], defaultValue) ? NSControlStateValueOn : NSControlStateValueOff;
+    return item;
+}
+
+- (void)rebuildTrayMenuForce:(BOOL)force {
+    if (!self.statusItem) return;
+    if (!force) return;
+    self.traySignature = [self traySignatureString];
+
+    NSMenu *menu = self.trayMenu;
+    if (!menu) {
+        menu = [[NSMenu alloc] initWithTitle:@"轻松日程"];
+        menu.delegate = self;
+        menu.autoenablesItems = NO;
+        self.trayMenu = menu;
+        self.statusItem.menu = menu;
+    }
+    // menuNeedsUpdate: 期间重建是 AppKit 支持的路径；轮询时只在菜单关闭时重建。
+    [menu removeAllItems];
+
+    [self addTrayItem:menu title:[self statusLine] action:nil enabled:NO];
+    [self addTrayItem:menu title:@"打开轻松日程" action:@selector(showMainWindow) enabled:YES];
+    BOOL running = [self isOrganizing];
+    [self addTrayItem:menu title:running ? @"正在整理中…" : @"立即整理" action:@selector(organizeNow) enabled:!running];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSDictionary *relayLabels = @{@"connected": @"已加密连接", @"connecting": @"正在连接", @"error": @"连接异常"};
+    NSString *relay = [self relayStatus];
+    NSString *relayText = relay ? relayLabels[relay] : nil;
+    if (!relayText) relayText = @"未开启";
+    [self addTrayItem:menu title:[NSString stringWithFormat:@"手机通道 · %@", relayText] action:nil enabled:NO];
+    BOOL digestEnabled = relay.length > 0 && ![relay isEqualToString:@"disabled"];
+    [self addTrayItem:menu title:@"发送今日汇总到手机" action:@selector(sendDigestNow) enabled:digestEnabled];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    [menu addItem:[self trayCheckbox:@"开机自动启动" key:@"autoLaunch"]];
+    [menu addItem:[self trayCheckbox:@"开机静默启动" key:@"silentLaunch"]];
+    [menu addItem:[self trayCheckbox:@"关闭时最小化到托盘" key:@"closeToTray"]];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    [self addTrayItem:menu title:@"打开完全磁盘访问权限设置…" action:@selector(openFullDiskAccessSettings) enabled:YES];
+    [self addTrayItem:menu title:@"退出轻松日程" action:@selector(quitApp) enabled:YES];
+}
+
+- (void)updateTrayStatus {
+    if (!self.statusItem) return;
+    NSString *line = [self statusLine];
+    self.statusItem.button.toolTip = [NSString stringWithFormat:@"轻松日程 · %@", line];
+    // 用户正展开菜单时绝不 removeAllItems，否则菜单会突然收起。
+    if (self.trayMenuOpen) return;
+    NSString *signature = [self traySignatureString];
+    if (![signature isEqualToString:self.traySignature ?: @""]) [self rebuildTrayMenuForce:YES];
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    if (menu == self.trayMenu) self.trayMenuOpen = YES;
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    if (menu == self.trayMenu) self.trayMenuOpen = NO;
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu == self.trayMenu) [self rebuildTrayMenuForce:YES];
+}
+
+- (void)togglePref:(NSMenuItem *)sender {
+    NSString *key = QSStringValue(sender.representedObject);
+    if (!key.length) return;
+    BOOL current = QSBoolValue(self.lastPrefs[key], [key isEqualToString:@"closeToTray"]);
+    BOOL next = !current;
+    // AppKit 通常会自动切换 checkbox；这里显式同步一次，避免展开期间视觉状态回跳。
+    sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
+    [self api:@"/api/settings" body:@{key: @(next)} completion:^(NSDictionary *result) {
+        NSDictionary *settings = QSDictionaryValue(result[@"settings"]);
+        if (!settings) {
+            // 更新失败时回滚勾选状态，避免 UI 与服务端设置长期不一致。
+            sender.state = current ? NSControlStateValueOn : NSControlStateValueOff;
+        } else {
+            [self syncPrefs:settings];
+        }
+        [self updateTrayStatus];
+    }];
+}
+
+#pragma mark - Notifications
+
+- (void)ensureNotificationAuthorization:(void (^)(BOOL granted, NSString *errorText))completion {
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        UNAuthorizationStatus status = settings.authorizationStatus;
+        if (status == UNAuthorizationStatusAuthorized || status == UNAuthorizationStatusProvisional) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
+            return;
+        }
+        if (status == UNAuthorizationStatusDenied) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, @"请在系统设置 → 通知 中允许轻松日程通知");
+            });
+            return;
+        }
+        // notDetermined：授权请求只在主线程串行发起，同一批通知不会重复弹系统授权框。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.authRequestInFlight) {
+                [self.authWaiters addObject:[completion copy]];
+                return;
+            }
+            self.authRequestInFlight = YES;
+            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
+                                  completionHandler:^(BOOL granted, NSError *error) {
+                NSString *errorText = granted ? nil : (error.localizedDescription ?: @"请在系统设置中允许轻松日程通知");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.authRequestInFlight = NO;
+                    completion(granted, errorText);
+                    NSArray *waiters = [self.authWaiters copy];
+                    [self.authWaiters removeAllObjects];
+                    for (id waiter in waiters) ((void (^)(BOOL, NSString *))waiter)(granted, errorText);
+                });
+            }];
+        });
+    }];
+}
+
+- (void)finishDelivery:(NSString *)identifier expiresAt:(NSNumber *)expiresAt error:(NSString *)errorText {
+    [self.inFlight removeObject:identifier];
+    double fallback = NSDate.date.timeIntervalSince1970 * 1000 + 5 * 60 * 1000;
+    self.delivered[identifier] = @(expiresAt ? expiresAt.doubleValue : fallback);
+    self.notifyError = errorText;
+    [self ack:identifier];
+    [self hello];
+}
+
+- (void)deliver:(NSDictionary *)item {
+    if (![item isKindOfClass:NSDictionary.class]) return;
+    NSString *identifier = QSStringValue(item[@"id"]);
+    if (!identifier.length || [self.inFlight containsObject:identifier]) return;
+
+    double now = NSDate.date.timeIntervalSince1970 * 1000;
+    NSNumber *expiresAt = QSNumberValue(item[@"expiresAt"]);
+    if (expiresAt && expiresAt.doubleValue <= now) { [self ack:identifier]; return; }
+    if (self.delivered[identifier]) { [self ack:identifier]; return; }
+
+    NSString *title = QSStringValue(item[@"title"]) ?: @"轻松日程";
+    NSString *body = QSStringValue(item[@"body"]) ?: @"";
+    NSDictionary *payload = QSDictionaryValue(item[@"payload"]);
+    [self.inFlight addObject:identifier];
+
+    __weak typeof(self) weakSelf = self;
+    [self ensureNotificationAuthorization:^(BOOL granted, NSString *errorText) {
+        QingsongAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (!granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                QingsongAppDelegate *inner = weakSelf;
+                if (inner) [inner finishDelivery:identifier expiresAt:expiresAt error:errorText];
+            });
+            return;
+        }
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = title;
+        content.body = body;
+        content.sound = [UNNotificationSound defaultSound];
+        if (payload) content.userInfo = payload;
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
+        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                QingsongAppDelegate *inner = weakSelf;
+                if (inner) [inner finishDelivery:identifier expiresAt:expiresAt error:error ? error.localizedDescription : nil];
+            });
+        }];
+    }];
 }
 
 - (void)ack:(NSString *)identifier {
     [self api:@"/api/notifications/ack" body:@{@"id":identifier} completion:nil];
 }
 
-- (void)deliver:(NSDictionary *)item {
-    NSString *identifier = item[@"id"];
-    if (!identifier || [self.inFlight containsObject:identifier]) return;
-    if (self.delivered[identifier]) { [self ack:identifier]; return; }
-    [self.inFlight addObject:identifier];
-    void (^finish)(NSString *) = ^(NSString *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.inFlight removeObject:identifier];
-            self.delivered[identifier] = item[@"expiresAt"];
-            self.notifyError = error;
-            [self ack:identifier];
-            [self hello];
-        });
-    };
-    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *error) {
-        if (!granted || error) { finish(error.localizedDescription ?: @"请在系统设置中允许轻松日程通知"); return; }
-        if ([item[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970 * 1000) { finish(nil); return; }
-        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-        content.title = item[@"title"];
-        content.body = item[@"body"];
-        content.userInfo = item[@"payload"];
-        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
-        [center addNotificationRequest:req withCompletionHandler:^(NSError *err) { finish(err.localizedDescription); }];
-    }];
-}
+#pragma mark - Polling
 
 - (void)pollDesktop {
     [self hello];
@@ -203,6 +497,17 @@
             if (prefs) [self syncPrefs:prefs];
         }];
     }
+    if (!self.statePending) {
+        self.statePending = YES;
+        [self api:@"/api/state" body:nil completion:^(NSDictionary *result) {
+            self.statePending = NO;
+            if (!result) return;
+            self.desktopState = result;
+            NSDictionary *settings = QSDictionaryValue(result[@"settings"]);
+            if (settings) [self syncPrefs:settings];
+            [self updateTrayStatus];
+        }];
+    }
     if (self.queuePending) return;
     self.queuePending = YES;
     [self api:@"/api/notifications/pending" body:nil completion:^(NSDictionary *result) {
@@ -210,47 +515,84 @@
         double now = NSDate.date.timeIntervalSince1970 * 1000;
         for (NSString *key in self.delivered.allKeys)
             if (self.delivered[key].doubleValue <= now) [self.delivered removeObjectForKey:key];
-        for (NSDictionary *item in result[@"notifications"]) [self deliver:item];
+        id notifications = result[@"notifications"];
+        if (![notifications isKindOfClass:NSArray.class]) return;
+        for (id item in notifications) {
+            if ([item isKindOfClass:NSDictionary.class]) [self deliver:item];
+        }
     }];
 }
 
 - (void)serverReady {
+    [self.pollTimer invalidate];
+    self.pageReady = NO;
     if (self.webView) [self goHome];
     [self pollDesktop];
     __weak typeof(self) weakSelf = self;
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) { [weakSelf pollDesktop]; }];
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf pollDesktop];
+    }];
 }
 
-- (void)didWake:(NSNotification *)note {
-    [self api:@"/api/scheduler/wake" body:@{} completion:^(NSDictionary *result) { [self pollDesktop]; }];
+- (void)systemDidWake:(__unused NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.serverURL || self.quitting) return;
+        [self api:@"/api/scheduler/wake" body:@{} completion:^(__unused NSDictionary *result) {
+            [self pollDesktop];
+        }];
+    });
 }
+
+#pragma mark - Navigation
 
 - (void)navigateIfReady {
-    if (!self.pendingNavigation || !self.pageReady || ![self isInternalURL:self.webView.URL]) return;
-    [self.webView callAsyncJavaScript:@"return await window.__qingsongNavigate(payload)"
-        arguments:@{@"payload":self.pendingNavigation} inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    self.pendingNavigation = nil;
+    if (!self.pendingNavigation || !self.pageReady || !self.webView.URL) return;
+    if (![self isInternalURL:self.webView.URL]) return;
+    if (self.webView.isLoading) return;
+    // bridge.html 是手机端页面，先回首页，保留 pendingNavigation，首页加载完成后再执行跳转。
+    if ([self.webView.URL.path isEqualToString:@"/bridge.html"]) {
+        if (self.serverURL) [self.webView loadRequest:[NSURLRequest requestWithURL:self.serverURL]];
+        return;
+    }
+    NSDictionary *payload = self.pendingNavigation;
+    __weak typeof(self) weakSelf = self;
+    [self.webView callAsyncJavaScript:@"if (typeof window.__qingsongNavigate === 'function') { return await window.__qingsongNavigate(payload); } return false;"
+                            arguments:@{@"payload": payload}
+                              inFrame:nil
+                       inContentWorld:WKContentWorld.pageWorld
+                    completionHandler:^(__unused id result, NSError *error) {
+        if (error) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QingsongAppDelegate *strongSelf = weakSelf;
+            // 只清除本次执行的 payload，避免异步期间新到的通知跳转被误清。
+            if (strongSelf && strongSelf.pendingNavigation == payload) strongSelf.pendingNavigation = nil;
+        });
+    }];
 }
 
-- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+- (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
     self.pageReady = [self isInternalURL:webView.URL];
     [self navigateIfReady];
 }
 
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)note
+- (void)userNotificationCenter:(__unused UNUserNotificationCenter *)center
+       willPresentNotification:(__unused UNNotification *)note
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
-    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
 }
 
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response
+- (void)userNotificationCenter:(__unused UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))completion {
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.pendingNavigation = response.notification.request.content.userInfo;
+        NSDictionary *payload = QSDictionaryValue(response.notification.request.content.userInfo);
+        self.pendingNavigation = payload.count ? payload : nil;
         [self showMainWindow];
         completion();
     });
 }
 
+#pragma mark - Window setup
 
 - (void)setupWindow {
     NSRect frame = NSMakeRect(0, 0, 1260, 860);
@@ -263,7 +605,8 @@
     self.window.title = @"轻松日程";
     self.window.releasedWhenClosed = NO;
     self.window.minSize = NSMakeSize(860, 600);
-    self.window.backgroundColor = [NSColor colorWithCalibratedRed:0.953 green:0.933 blue:0.933 alpha:1.0];
+    // Apple Liquid Glass 底色 #f5f5f7。
+    self.window.backgroundColor = [NSColor colorWithSRGBRed:245.0 / 255.0 green:245.0 / 255.0 blue:247.0 / 255.0 alpha:1.0];
     self.window.delegate = self;
     [self.window center];
     [self.window setFrameAutosaveName:@"QingsongRiliMainWindow"];
@@ -291,8 +634,10 @@
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"轻松日程"];
     [appMenu addItemWithTitle:@"关于轻松日程" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"打开数据目录" action:@selector(openDataFolder) keyEquivalent:@""];
-    [appMenu addItemWithTitle:@"在浏览器中打开" action:@selector(openInBrowser) keyEquivalent:@""];
+    NSMenuItem *openData = [appMenu addItemWithTitle:@"打开数据目录" action:@selector(openDataFolder) keyEquivalent:@""];
+    openData.target = self;
+    NSMenuItem *openBrowser = [appMenu addItemWithTitle:@"在浏览器中打开" action:@selector(openInBrowser) keyEquivalent:@""];
+    openBrowser.target = self;
     NSMenuItem *fullDiskAccessItem = [appMenu addItemWithTitle:@"打开完全磁盘访问权限设置…"
                                                       action:@selector(openFullDiskAccessSettings)
                                                keyEquivalent:@""];
@@ -315,15 +660,19 @@
     [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
     editItem.submenu = editMenu;
 
-    // View menu
+    // View menu：本类自定义 action 必须显式指定 target，不能依赖响应者链。
     NSMenuItem *viewItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:viewItem];
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"视图"];
-    [viewMenu addItemWithTitle:@"重新加载" action:@selector(reloadPage) keyEquivalent:@"r"];
-    [viewMenu addItemWithTitle:@"回到首页" action:@selector(goHome) keyEquivalent:@"H"];
+    NSMenuItem *reload = [viewMenu addItemWithTitle:@"重新加载" action:@selector(reloadPage) keyEquivalent:@"r"];
+    reload.target = self;
+    NSMenuItem *home = [viewMenu addItemWithTitle:@"回到首页" action:@selector(goHome) keyEquivalent:@"H"];
+    home.target = self;
     [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItemWithTitle:@"后退" action:@selector(goBack) keyEquivalent:@"["];
-    [viewMenu addItemWithTitle:@"前进" action:@selector(goForward) keyEquivalent:@"]"];
+    NSMenuItem *back = [viewMenu addItemWithTitle:@"后退" action:@selector(goBack) keyEquivalent:@"["];
+    back.target = self;
+    NSMenuItem *forward = [viewMenu addItemWithTitle:@"前进" action:@selector(goForward) keyEquivalent:@"]"];
+    forward.target = self;
     viewItem.submenu = viewMenu;
 
     // Window menu
@@ -434,6 +783,43 @@
     return nil;
 }
 
+- (NSFileHandle *)openServerLog {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/QingsongRili"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error]) return nil;
+    NSString *file = [dir stringByAppendingPathComponent:@"server.log"];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:file error:nil];
+    if ([attrs[NSFileSize] unsignedLongLongValue] > 5 * 1024 * 1024) {
+        [fm removeItemAtPath:file error:nil];
+    }
+    if (![fm fileExistsAtPath:file]) {
+        [fm createFileAtPath:file contents:nil attributes:nil];
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:file];
+    [handle seekToEndOfFile];
+    return handle;
+}
+
+- (void)appendServerLog:(NSString *)text {
+    if (!text.length) return;
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    @synchronized (self) {
+        if (self.serverLogHandle) [self.serverLogHandle writeData:data error:nil];
+    }
+}
+
+- (void)resetServerResources {
+    self.serverPipe.fileHandleForReading.readabilityHandler = nil;
+    @synchronized (self) {
+        [self.serverLogHandle closeFile];
+        self.serverLogHandle = nil;
+    }
+    self.serverPipe = nil;
+    self.serverTask = nil;
+    self.ownsServer = NO;
+}
+
 - (NSURL *)launchLocalServerError:(NSError **)outError {
     NSString *entry = [self.projectDir stringByAppendingPathComponent:@"server.mjs"];
     if (![[NSFileManager defaultManager] fileExistsAtPath:entry]) {
@@ -478,65 +864,120 @@
     task.environment = env;
 
     NSPipe *pipe = [NSPipe pipe];
+    self.serverPipe = pipe;
+    self.serverLogHandle = [self openServerLog];
     task.standardOutput = pipe;
     task.standardError = pipe;
 
-    if (![task launchAndReturnError:outError]) {
-        return nil;
-    }
-    self.serverTask = task;
-    self.ownsServer = YES;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSURL *detected = nil;
+    __block BOOL settled = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSMutableString *acc = [NSMutableString string];
     NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"http://127\\.0\\.0\\.1:(\\d{2,5})" options:0 error:nil];
 
+    __weak typeof(self) weakSelf = self;
+    task.terminationHandler = ^(NSTask *finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QingsongAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.quitting) return;
+            if (strongSelf.serverTask != finished || !strongSelf.serverURL) return;
+            [strongSelf handleUnexpectedServerExit];
+        });
+    };
+
+    // 先登记 serverTask，避免极短命进程在赋值前退出导致漏掉提示。
+    self.serverTask = task;
+    if (![task launchAndReturnError:outError]) {
+        self.serverTask = nil;
+        self.serverPipe = nil;
+        @synchronized (self) {
+            [self.serverLogHandle closeFile];
+            self.serverLogHandle = nil;
+        }
+        return nil;
+    }
+    self.ownsServer = YES;
+
+    // 关键修复：匹配到启动 URL 之后继续读取并排空 stdout/stderr。
+    // 若在这里把 readabilityHandler 置 nil，常驻托盘运行久了管道写满 64KB，
+    // node server.mjs 会永久阻塞在 write 上，表现为后台假死。
     pipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
         NSData *data = [handle availableData];
         if (data.length == 0) {
             handle.readabilityHandler = nil;
-            dispatch_semaphore_signal(sem);
-            return;
-        }
-        NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (!chunk) return;
-        @synchronized (acc) {
-            [acc appendString:chunk];
-            if (!detected) {
-                NSTextCheckingResult *m = [regex firstMatchInString:acc options:0 range:NSMakeRange(0, acc.length)];
-                if (m) {
-                    NSString *found = [acc substringWithRange:m.range];
-                    detected = [NSURL URLWithString:found];
-                    handle.readabilityHandler = nil;
+            @synchronized (acc) {
+                if (!settled) {
+                    settled = YES;
                     dispatch_semaphore_signal(sem);
                 }
             }
+            return;
+        }
+        NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!chunk.length) return;
+        [weakSelf appendServerLog:chunk];
+        @synchronized (acc) {
+            if (settled || detected) return;
+            [acc appendString:chunk];
+            if (acc.length > 65536) [acc deleteCharactersInRange:NSMakeRange(0, acc.length - 65536)];
+            NSTextCheckingResult *match = [regex firstMatchInString:acc options:0 range:NSMakeRange(0, acc.length)];
+            if (!match) return;
+            detected = [NSURL URLWithString:[acc substringWithRange:match.range]];
+            settled = YES;
+            dispatch_semaphore_signal(sem);
         }
     };
 
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)));
-    pipe.fileHandleForReading.readabilityHandler = nil;
 
     if (detected) return detected;
     NSURL *polled = [self findRunningServer];
     if (polled) return polled;
 
+    [self stopOwnedServer];
     if (outError) {
-        *outError = [NSError errorWithDomain:@"QingsongRili" code:3 userInfo:@{
-            NSLocalizedDescriptionKey: @"本地服务启动超时，请检查端口或 Node.js 环境"
-        }];
+        *outError = QSError(@"本地服务启动超时，请检查端口或 Node.js 环境");
     }
     return nil;
 }
 
+- (void)handleUnexpectedServerExit {
+    if (self.quitting) return;
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+    self.prefsPending = NO;
+    self.queuePending = NO;
+    self.statePending = NO;
+    self.serverURL = nil;
+    self.pageReady = NO;
+    [self resetServerResources];
+
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"轻松日程";
+    alert.informativeText = @"后台服务已停止，是否重新启动？";
+    [alert addButtonWithTitle:@"重新启动"];
+    [alert addButtonWithTitle:@"退出"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [self showMainWindow];
+        [self showSplash:@"正在重新启动轻松日程…" isError:NO];
+        [self bootstrapServer];
+    } else {
+        self.quitting = YES;
+        [NSApp terminate:nil];
+    }
+}
+
 - (void)bootstrapServer {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (self.quitting) return;
         NSURL *existing = [self findRunningServer];
         if (existing) {
             self.ownsServer = NO;
             self.serverURL = existing;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.quitting) return;
                 [self serverReady];
             });
             return;
@@ -547,11 +988,13 @@
         if (started) {
             self.serverURL = started;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.quitting) return;
                 [self serverReady];
             });
         } else {
             NSString *msg = err ? [NSString stringWithFormat:@"启动失败：%@", err.localizedDescription] : @"启动失败";
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.quitting) return;
                 [self showMainWindow];
                 [self showSplash:msg isError:YES];
             });
@@ -561,21 +1004,25 @@
 
 - (void)stopOwnedServer {
     if (self.ownsServer && self.serverTask && self.serverTask.isRunning) {
+        self.serverTask.terminationHandler = nil;
         [self.serverTask terminate];
-        self.serverTask = nil;
     }
+    [self resetServerResources];
 }
 
 - (void)showSplash:(NSString *)message isError:(BOOL)isError {
-    NSString *color = isError ? @"#d9382e" : @"#3b87d6";
+    NSString *color = isError ? @"#d9382e" : @"#1d1d1f";
     NSString *esc = [[message stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
                      stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
     NSString *html = [NSString stringWithFormat:
         @"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><style>"
         "body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;"
-        "background:#f3eeee;font-family:-apple-system,'PingFang SC',sans-serif;color:#222;}"
-        ".box{background:#fff;padding:28px 34px;border-radius:18px;box-shadow:0 6px 24px rgba(0,0,0,.08);text-align:center;max-width:460px;}"
-        "h1{margin:0 0 10px;font-size:22px;color:#3b87d6;}"
+        "background:#f5f5f7;font-family:-apple-system,'PingFang SC',sans-serif;color:#1d1d1f;}"
+        ".box{background:rgba(255,255,255,.78);padding:28px 34px;border-radius:22px;"
+        "border:1px solid rgba(0,0,0,.06);box-shadow:0 1px 3px rgba(0,0,0,.05),0 18px 50px rgba(0,0,0,.08);"
+        "-webkit-backdrop-filter:blur(22px) saturate(180%%);backdrop-filter:blur(22px) saturate(180%%);"
+        "text-align:center;max-width:460px;}"
+        "h1{margin:0 0 10px;font-size:22px;color:#0071e3;letter-spacing:-.02em;}"
         "p{margin:0;font-size:14px;color:%@;line-height:1.6;}"
         "</style></head><body><div class='box'><h1>轻松日程</h1><p>%@</p></div></body></html>",
         color, esc];
@@ -589,7 +1036,7 @@
         && [url.port isEqual:self.serverURL.port];
 }
 
-- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+- (void)webView:(__unused WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = navigationAction.request.URL;
     if (url && ([url.scheme isEqualToString:@"http"] || [url.scheme isEqualToString:@"https"]) && ![self isInternalURL:url]) {
         [[NSWorkspace sharedWorkspace] openURL:url];
@@ -599,7 +1046,7 @@
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
-- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
+- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(__unused WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(__unused WKWindowFeatures *)windowFeatures {
     NSURL *url = navigationAction.request.URL;
     if (url) {
         if ([self isInternalURL:url]) {
@@ -611,7 +1058,7 @@
     return nil;
 }
 
-- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+- (void)webView:(__unused WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(__unused WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"轻松日程";
     alert.informativeText = message ?: @"";
@@ -621,7 +1068,7 @@
     }];
 }
 
-- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
+- (void)webView:(__unused WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(__unused WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"轻松日程";
     alert.informativeText = message ?: @"";
@@ -634,7 +1081,7 @@
 
 @end
 
-int main(int argc, const char *argv[]) {
+int main(__unused int argc, __unused const char *argv[]) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];

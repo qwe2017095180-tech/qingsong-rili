@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2",
+  "version": "1.4.3",
   "releasedAt": "2026-12-17",
-  "notes": "换装 Apple 极简黑白陶瓷风应用图标（与手机端轻松打卡成套统一），优化顶栏图标与托盘多尺寸清晰度。",
+  "notes": "全面适配 v1.4.x 到 macOS 原生桌面版：补齐菜单栏完整托盘控制与开机自启、修复后台常驻日志管道阻塞与通知空值崩溃、补全 Liquid Glass 毛玻璃前缀、统一跨平台加密压缩字节与单测全绿。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }

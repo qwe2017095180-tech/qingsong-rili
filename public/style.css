@@ -1740,6 +1740,7 @@ body.onboarding-locked #setupDialog::backdrop {
   overflow-y: auto;
   background: rgba(255,255,255,.88);
   backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   padding: 6px;
   border: 1px solid rgba(0,0,0,.08);
   border-radius: 16px;
@@ -1787,7 +1788,7 @@ body.in-settings {
   background: var(--bg);
 }
 .in-settings :is(.topbar,.setup-strip,.runbar) { display: none; }
-.in-settings .app-navigation { background: rgba(245,245,247,.8); backdrop-filter: blur(20px) saturate(180%); }
+.in-settings .app-navigation { background: rgba(245,245,247,.8); backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%); }
 .in-settings .toastbar { bottom: 155px; }
 .settings-page { max-width: 1080px; margin: auto; padding-top: clamp(24px,5vw,56px); font-variant-numeric: tabular-nums; }
 #settingsBody { display: grid; grid-template-columns: 230px minmax(0,1fr); align-items: start; gap: clamp(26px,4vw,50px); }
@@ -1885,13 +1886,14 @@ body.in-settings {
   border-radius: var(--pill); font-size: 14px; white-space: nowrap;
   background: rgba(255,255,255,.84); border: 1px solid var(--line); box-shadow: var(--panel-shadow);
   backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
 }
 #settingsActions, #strengthMenu {
-  transition: opacity .35s, transform .35s, backdrop-filter .35s;
+  transition: opacity .35s, transform .35s, backdrop-filter .35s, -webkit-backdrop-filter .35s;
   transition-timing-function: cubic-bezier(.32,.72,0,1);
 }
 @starting-style {
-  #settingsActions, #strengthMenu { opacity: 0; transform: scale(.97); backdrop-filter: blur(0) saturate(180%); }
+  #settingsActions, #strengthMenu { opacity: 0; transform: scale(.97); backdrop-filter: blur(0) saturate(180%); -webkit-backdrop-filter: blur(0) saturate(180%); }
 }
 #settingsTabs .short-name { display: none; }
 @media (max-width:859px) {
@@ -1923,7 +1925,7 @@ body.in-settings {
   .settings-pane .switch input::before { transition: none; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  #settingsActions, #strengthMenu, .in-settings .app-navigation { background: white; backdrop-filter: none; border: 1px solid #0005; }
+  #settingsActions, #strengthMenu, .in-settings .app-navigation { background: white; backdrop-filter: none; -webkit-backdrop-filter: none; border: 1px solid #0005; }
 }
 
 #editNotice { margin-bottom: 20px; }

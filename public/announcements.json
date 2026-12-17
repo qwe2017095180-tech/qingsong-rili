@@ -2,6 +2,29 @@
   "updatedAt": "2026-12-17",
   "items": [
     {
+      "id": "release-1.4.3",
+      "version": "1.4.3",
+      "date": "2026-12-17",
+      "tag": "更新",
+      "title": "v1.4.3 · macOS 全面对齐 v1.4 特性、菜单栏托盘与 Liquid Glass 精修",
+      "summary": "同步最新 Apple 极简图标、Liquid Glass 设置页与跨网 E2EE 同步到 macOS 原生桌面版，并加固后台常驻稳定性与原生通知体验。",
+      "actions": [
+        { "label": "🔄 检查更新", "action": "update" },
+        { "label": "📱 连接手机", "action": "bridge" }
+      ],
+      "blocks": [
+        { "t": "h", "text": "🍎 macOS 原生版升级与加固" },
+        {
+          "t": "list",
+          "items": [
+            "**完整菜单栏托盘体验**：支持查看下次整理状态、手机加密通道状态、一键发送今日汇总、开机自动启动 / 静默启动 / 最小化到托盘开关，以及锁屏解锁自动唤醒补跑。",
+            "**后台常驻防阻塞与稳健通知**：修复长时间驻留托盘时日志管道写满可能阻塞本地服务的问题；加固原生通知空值守卫并补齐默认提示音与前台横幅。",
+            "**WebKit Liquid Glass 与跨平台兼容**：补齐 `-webkit-backdrop-filter` 渲染前缀，统一跨平台 E2EE 压缩头字节与 macOS 权限回退逻辑。"
+          ]
+        }
+      ]
+    },
+    {
       "id": "release-1.4.0",
       "version": "1.4.0",
       "date": "2026-12-17",
