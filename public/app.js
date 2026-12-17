@@ -1092,7 +1092,7 @@ async function retryGroups() {
   }
 }
 
-const MAC_FDA_GUIDANCE = 'macOS 隐私保护拦截了微信数据目录读取。请在「完全磁盘访问权限」中勾选或拖入「轻松日程」。如刚更新过版本，请关闭权限开关后再打开。授权后按 Cmd+Q 完全退出，再重新打开轻松日程。';
+const MAC_FDA_GUIDANCE = 'macOS 隐私保护拦截了微信数据目录读取。请在「完全磁盘访问权限」中添加「轻松日程」；如列表已有旧条目，仅拨动开关无效，请选中后点左下角「−」删除，再点「+」重新添加 /Applications/轻松日程.app，最后按 Cmd+Q（或从右上角托盘）完全退出并重开。';
 
 async function openMacFdaSettings(revealApp = false) {
   const action = revealApp ? '定位轻松日程.app' : '打开完全磁盘访问权限设置';
