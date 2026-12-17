@@ -88,8 +88,27 @@ ${PROJECT_DIR_XML}
 </plist>
 EOF
 
-# 4. 本机签名并同步到 /Applications
-codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
+# 4. 签名并同步到 /Applications
+# 便携版始终 ad-hoc（不绑定个人本机证书）；本机版优先使用固定代码签名证书，
+# 避免每次重编后 cdhash 变化导致「完全磁盘访问权限」失效。
+USE_SIGN_IDENTITY="${SIGN_IDENTITY:-${QINGSONG_SIGN_IDENTITY:-}}"
+if [ "$PORTABLE" != "1" ] && [ -z "$USE_SIGN_IDENTITY" ]; then
+  AUTO_CERT="$(security find-identity -v -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep '"QingsongRili Local Signing"' | head -n 1 | awk '{print $2}' || true)"
+  if [ -n "$AUTO_CERT" ]; then
+    USE_SIGN_IDENTITY="$AUTO_CERT"
+  fi
+fi
+
+if [ "$PORTABLE" = "1" ] || [ -z "$USE_SIGN_IDENTITY" ]; then
+  codesign --force --deep --sign - "$OUT_APP"
+  if [ "$PORTABLE" != "1" ]; then
+    echo "提示：当前为临时 ad-hoc 签名，重编后可能需重新授权；运行 ./tools/setup-mac-signing.sh 可启用本机固定证书签名。"
+  fi
+else
+  codesign --force --deep --sign "$USE_SIGN_IDENTITY" "$OUT_APP"
+  codesign --verify --deep --strict "$OUT_APP"
+  echo "已使用本机固定证书签名：${USE_SIGN_IDENTITY}"
+fi
 
 if [ "${SKIP_INSTALL:-0}" != "1" ] && [ -w "/Applications" ]; then
   rm -rf "$INSTALL_APP"

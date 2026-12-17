@@ -33,8 +33,8 @@ cp "$ROOT/relay/server.mjs" "$OUT/relay/"
 cp "$ROOT"/public/* "$OUT/public/"
 
 cp "$ROOT/tools/list_sessions.py" "$ROOT/tools/find_images.py" "$ROOT/tools/ocr.swift" \
-   "$ROOT/tools/build-mac-app.sh" "$ROOT/tools/sqlcipher-arm64.sh" "$OUT/tools/"
-chmod +x "$OUT/tools/list_sessions.py" "$OUT/tools/build-mac-app.sh" "$OUT/tools/sqlcipher-arm64.sh"
+   "$ROOT/tools/build-mac-app.sh" "$ROOT/tools/setup-mac-signing.sh" "$ROOT/tools/sqlcipher-arm64.sh" "$OUT/tools/"
+chmod +x "$OUT/tools/list_sessions.py" "$OUT/tools/build-mac-app.sh" "$OUT/tools/setup-mac-signing.sh" "$OUT/tools/sqlcipher-arm64.sh"
 
 cp "$ROOT/desktop/main.js" "$ROOT/desktop/auto-launch.cjs" "$ROOT/desktop/package.json" "$ROOT/desktop/package-lock.json" "$ROOT/desktop/README.md" "$OUT/desktop/"
 cp "$ROOT/desktop/macos/QingsongApp.m" "$OUT/desktop/macos/"
