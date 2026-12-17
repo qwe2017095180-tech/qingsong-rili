@@ -190,13 +190,16 @@ function buildMenu() {
 }
 
 function createWindow(url) {
+  const winIcon = [ICON, path.join(__dirname, 'build', 'icon.png')]
+    .map(file => nativeImage.createFromPath(file))
+    .find(image => !image.isEmpty()) || ICON;
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 880,
     minWidth: 960,
     minHeight: 640,
     title: '轻松日程',
-    icon: ICON,
+    icon: winIcon,
     backgroundColor: '#f3eeee',
     autoHideMenuBar: true,
     show: false,
@@ -206,6 +209,18 @@ function createWindow(url) {
       spellcheck: false,
     },
   });
+  if (process.platform === 'win32') {
+    if (typeof mainWindow.setIcon === 'function') mainWindow.setIcon(winIcon);
+    if (typeof mainWindow.setAppDetails === 'function') {
+      mainWindow.setAppDetails({
+        appId: APP_ID,
+        appIconPath: ICON,
+        appIconIndex: 0,
+        relaunchCommand: `"${process.execPath}" "${__dirname}"`,
+        relaunchDisplayName: '轻松日程',
+      });
+    }
+  }
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
