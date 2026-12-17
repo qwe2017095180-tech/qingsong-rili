@@ -100,7 +100,7 @@ function startServer() {
 
     serverProc = spawn(process.execPath, [SERVER_ENTRY], {
       cwd: ROOT,
-      env: { ...process.env, NO_OPEN: '1', ELECTRON_RUN_AS_NODE: '1' },
+      env: { ...process.env, NO_OPEN: '1', ELECTRON_RUN_AS_NODE: '1', NODE_USE_ENV_PROXY: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });

@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <CFNetwork/CFNetwork.h>
 
 #pragma mark - JSON value helpers
 
@@ -783,6 +784,34 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     return nil;
 }
 
+- (void)applySystemProxyToEnv:(NSMutableDictionary *)env {
+    NSDictionary *settings = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+    if (![settings isKindOfClass:NSDictionary.class]) return;
+    NSString *existingHttp = env[@"HTTP_PROXY"] ?: env[@"http_proxy"];
+    NSString *existingHttps = env[@"HTTPS_PROXY"] ?: env[@"https_proxy"];
+    if (!existingHttp.length && QSBoolValue(settings[(id)kCFNetworkProxiesHTTPEnable], NO)) {
+        NSString *host = QSStringValue(settings[(id)kCFNetworkProxiesHTTPProxy]);
+        NSNumber *port = QSNumberValue(settings[(id)kCFNetworkProxiesHTTPPort]);
+        if (host.length && port.intValue > 0) {
+            env[@"HTTP_PROXY"] = [NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+    }
+    if (!existingHttps.length && QSBoolValue(settings[(id)kCFNetworkProxiesHTTPSEnable], NO)) {
+        NSString *host = QSStringValue(settings[(id)kCFNetworkProxiesHTTPSProxy]);
+        NSNumber *port = QSNumberValue(settings[(id)kCFNetworkProxiesHTTPSPort]);
+        if (host.length && port.intValue > 0) {
+            env[@"HTTPS_PROXY"] = [NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+    }
+    if (env[@"HTTP_PROXY"] || env[@"HTTPS_PROXY"] || env[@"http_proxy"] || env[@"https_proxy"]) {
+        NSString *noProxy = env[@"NO_PROXY"] ?: env[@"no_proxy"] ?: @"";
+        if (![noProxy containsString:@"127.0.0.1"]) {
+            NSString *localBypass = @"localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,*.local";
+            env[@"NO_PROXY"] = noProxy.length ? [NSString stringWithFormat:@"%@,%@", noProxy, localBypass] : localBypass;
+        }
+    }
+}
+
 - (NSFileHandle *)openServerLog {
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/QingsongRili"];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -861,6 +890,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         ? [NSString stringWithFormat:@"%@:%@", [extra componentsJoinedByString:@":"], oldPath]
         : [extra componentsJoinedByString:@":"];
     env[@"NO_OPEN"] = @"1";
+    // Node.js 24 内置 fetch 默认忽略 HTTP_PROXY/HTTPS_PROXY；显式启用以遵守本机代理（避免校园网共用出口撞 ntfy.sh 429）。
+    env[@"NODE_USE_ENV_PROXY"] = @"1";
+    [self applySystemProxyToEnv:env];
     task.environment = env;
 
     NSPipe *pipe = [NSPipe pipe];
