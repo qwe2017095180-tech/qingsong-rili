@@ -14,7 +14,7 @@ import { ModelOutputLengthError } from './lib/model-openai.mjs';
 import { summarizeFunWithModel } from './lib/fun-summary.mjs';
 import { activeProviderId, getProvider, isValidProviderId } from './lib/providers.mjs';
 import { pending, recent, complete } from './lib/queue.mjs';
-import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices } from './lib/bridge.mjs';
+import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices, applyNoticeUpdate } from './lib/bridge.mjs';
 import { createUpdater, normalizeMirrorPrefix } from './lib/update.mjs';
 import { detectLocalAgents, cleanLaunchEnv, launchLocalAgent } from './lib/agents.mjs';
 import { getExtractStrengthProfile, normalizeExtractStrength } from './lib/extract-strength.mjs';
@@ -540,7 +540,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // Settings can configure a login item. Accept browser requests to these APIs only from this origin.
-    if (p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
+    if (p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/notice/update' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
       const hosts = ['127.0.0.1', 'localhost'].map(host => host + ':' + req.socket.localPort);
       if (!hosts.includes(req.headers.host) || (req.headers.origin && !hosts.includes(req.headers.origin.replace(/^http:\/\//, '')))
         || (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json') && req.headers.origin)) {
@@ -625,6 +625,10 @@ const server = http.createServer(async (req, res) => {
             wechatReady: wechatReady(),
             aiAvailable: b.ready,
             aiEnabled: true,
+            strengthParams: Object.fromEntries(['concise', 'standard', 'detailed', 'thorough'].map(key => {
+              const { maxTokens, maxItems, minLimitPerGroup } = getExtractStrengthProfile(key);
+              return [key, { maxTokens, maxItems, minLimitPerGroup }];
+            })),
             ocrAvailable: false,
             engine: b.backend,
             backend: b.backend,
@@ -674,6 +678,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       store.reloadSettings();
       const s = store.settings;
+      if (Object.hasOwn(body, 'cardStyle')) {
+        if (!['white', 'category'].includes(body.cardStyle)) return send(res, 400, { ok: false, error: '无效的卡片配色' });
+        s.cardStyle = body.cardStyle;
+      }
       const prev = structuredClone(s);
       for (const key of ['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices', 'notifyOnOrganizeError', 'notifyBeforeDeadline']) {
         if (typeof body[key] === 'boolean') s[key] = body[key];
@@ -1034,6 +1042,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, job });
     }
 
+    if (p === '/api/notice/update' && req.method === 'POST') {
+      const result = applyNoticeUpdate(await readBody(req));
+      return send(res, result.ok ? 200 : result.notFound ? 404 : 400, result);
+    }
+
     if (p === '/api/notice' && req.method === 'POST') {
       const body = await readBody(req);
       store.reloadNotices();
@@ -1178,7 +1191,7 @@ function listen(port, attempt = 0) {
     console.log(`\n  轻松日程已启动 → ${url}\n`);
     if (process.env.NO_OPEN !== '1') openUrl(url);
     scheduleTick(0);
-    initBridge({ phoneSchedule, organize: remoteOrganize, onStatus: () => publishStatus(),
+    initBridge({ onNoticesUpdated: () => broadcast('notices', {}), phoneSchedule, organize: remoteOrganize, onStatus: () => publishStatus(),
       status: () => ({ running: state.running, lastOrganizeAt: state.lastRunAt, nextOrganizeAt: decision().nextRunAt })
     }).catch((e) => console.error('[轻松打卡连接]', e.message));
   });

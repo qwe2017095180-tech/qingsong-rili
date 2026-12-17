@@ -5,7 +5,7 @@ const Theme = (() => {
   const KEY = 'themeColor';
   const PALETTE = [
     ['轻松蓝', DEFAULT], ['晴空青', '#1f9aa8'], ['森野绿', '#2f9e6f'], ['暖阳橙', '#d97b29'],
-    ['珊瑚粉', '#dc5d78'], ['暮光紫', '#6e6be8'], ['绛莓红', '#c94a4a'], ['石墨灰', '#4f5966'],
+    ['珊瑚粉', '#dc5d78'], ['暮光紫', '#6e6be8'], ['绛莓红', '#c94a4a'], ['浅柠黄', '#f5e663'],
   ];
   const isValid = (value) => typeof value === 'string' && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value);
   const normalize = (value) => isValid(value) ? value.toLowerCase() : DEFAULT;
@@ -23,7 +23,8 @@ const Theme = (() => {
   }, 0);
   const inkOn = (color) => {
     const l = luminance(color);
-    return 1.05 / (l + 0.05) >= (l + 0.05) / (luminance(darkInk) + 0.05) ? '#fff' : '#1b1f24';
+    if (1.05 / (l + 0.05) >= 4.5) return '#fff';
+    return (l + 0.05) / (luminance(darkInk) + 0.05) >= 4.5 ? '#1b1f24' : '#000';
   };
 
   function apply(value, { persist = false } = {}) {
@@ -55,6 +56,7 @@ const Theme = (() => {
       'primary-ann-edge': tint(0.28),
       'primary-outline': tint(0.20),
       'primary-text': css(text),
+      'todo-text': css(text),
       'primary-text-deep': css(mix(text, black, 0.16)),
       'primary-link': css(text),
       'primary-focus': css(text),
@@ -74,7 +76,9 @@ const Theme = (() => {
   }
 
   addEventListener('storage', (event) => {
-    if (event.key === KEY && !document.getElementById('settingsDialog')?.open) apply(event.newValue);
+    if (document.getElementById('settingsView')?.hidden === false) return;
+    if (event.key === KEY) apply(event.newValue);
+    if (event.key === 'cardStyle') document.documentElement.dataset.cardStyle = event.newValue === 'category' ? 'category' : 'white';
   });
 
   return { DEFAULT, PALETTE, isValid, normalize, apply };
@@ -142,7 +146,7 @@ const ModalQueue = (() => {
   };
 })();
 
-/** 生成群聊列表 HTML（供「更多 → 群聊与定时」与「向导第 3 步」复用） */
+/** 生成群聊列表 HTML（供「设置 → 微信与群聊监听」与「向导第 3 步」复用） */
 function buildGroupListHtml({
   chats,
   chosenList,
@@ -195,10 +199,10 @@ function renderGroupPickerHtml({
   return `
     <div class="picker-toolbar">
       <div class="seg" id="${idPrefix}Mode">
-        <button type="button" class="${!isFun ? 'on' : ''}" data-gmode="notice" id="${idPrefix}NoticeTab">📚 通知群 (${noticeCount})</button>
-        <button type="button" class="${isFun ? 'on' : ''}" data-gmode="fun" id="${idPrefix}FunTab">🎮 娱乐群 (${funCount})</button>
+        <button type="button" class="${!isFun ? 'on' : ''}" data-gmode="notice" id="${idPrefix}NoticeTab">通知群 (${noticeCount})</button>
+        <button type="button" class="${isFun ? 'on' : ''}" data-gmode="fun" id="${idPrefix}FunTab">娱乐群 (${funCount})</button>
       </div>
-      <button type="button" class="btn ghost mirror-chip picker-refresh" id="${idPrefix}Refresh" title="重新从本地微信拉取最新群聊列表">🔄 刷新群聊</button>
+      <button type="button" class="btn ghost mirror-chip picker-refresh" id="${idPrefix}Refresh" title="重新从本地微信拉取最新群聊列表">刷新群聊</button>
     </div>
     <div class="s-desc picker-hint" id="${idPrefix}Hint">${hint}</div>
     <input class="s-input grp-search" id="${idPrefix}Search" placeholder="搜索群名或好友…" value="${esc(query)}" />

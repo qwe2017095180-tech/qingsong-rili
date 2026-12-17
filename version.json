@@ -1,7 +1,7 @@
 {
-  "version": "1.4.0",
+  "version": "1.4.1",
   "releasedAt": "2026-12-17",
-  "notes": "新增校园网、4G 与 5G 跨网加密同步，新日程即时推送，定时发送手机待办汇总。按消息发送时间推算相对日期，合并群聊补充与改期。顶栏可切换四档检索强度，支持自定义主题色、静默开机自启、托盘和桌面提醒，定时整理支持唤醒补跑。Windows 新增离线安装包。",
+  "notes": "新增独立设置页与按类型着色的日程卡片。支持电脑和手机双向编辑、删除日程，修复检索强度菜单被遮挡的问题。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }

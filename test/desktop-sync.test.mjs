@@ -281,3 +281,88 @@ test('bridge settings reject untrusted origin and malformed values without parti
   assert.equal(info.relayUrl, 'https://ntfy.sh');
   assert.equal(info.relayStatus, 'disabled');
 });
+
+test('card style defaults to white, rejects invalid values before mutation and persists on restart', async t => {
+  const { api, dir, base, stop, start } = await isolated(t);
+  assert.equal((await api('/api/state')).settings.cardStyle, 'white');
+  assert.equal((await api('/api/settings', { cardStyle: 'category' })).settings.cardStyle, 'category');
+  for (const cardStyle of [null, 'Category', {}, 1]) {
+    const res = await fetch(base + '/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cardStyle, autoLaunch: true }) });
+    assert.equal(res.status, 400);
+  }
+  const stored = JSON.parse(await readFile(path.join(dir, 'settings.json')));
+  assert.equal(stored.cardStyle, 'category');
+  assert.equal(stored.autoLaunch, false);
+  await stop();
+  await start();
+  assert.equal((await api('/api/state')).settings.cardStyle, 'category');
+  assert.equal((await api('/api/settings', { cardStyle: 'white' })).settings.cardStyle, 'white');
+});
+
+test('authenticated LAN update and delete refresh desktop via SSE and share the public snapshot', async t => {
+  const { api, base } = await isolated(t, {
+    notices: [{ id: 'one', status: 'todo', title: '原始标题', raw: 'private', runId: 'private' }],
+  });
+  const info = await api('/api/bridge/settings', { bridgeEnabled: true, bridgeRelayEnabled: false });
+  const endpoint = 'http://127.0.0.1:' + info.port + '/bridge/v1/notices';
+  const headers = { Authorization: 'Bearer ' + info.token, 'Content-Type': 'application/json' };
+  const post = async (action, body, status = 200) => {
+    const res = await fetch(endpoint + '/' + action, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(res.status, status);
+    return res.json();
+  };
+  assert.equal((await fetch(endpoint + '/update', { method: 'POST' })).status, 401);
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), 6000);
+  t.after(() => { clearTimeout(timeout); abort.abort(); });
+  const events = await fetch(base + '/api/desktop/stream', { signal: abort.signal });
+  const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    async function nextChange() {
+      let buffer = '';
+      while (!buffer.includes('event: notices')) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += chunk.value;
+      }
+    }
+    const id = 'one';
+    for (const bad of [{ title: '  ' }, { deadline: '2026-02-29' }, { deadline: '2028-02-29 24:00' },
+      { date: '2026-04-31' }, { category: '假期' }, { note: 2 }, { status: 'bad' }]) {
+      await post('update', { id, title: '应保持不变', ...bad }, 400);
+    }
+    assert.equal((await api('/api/state')).notices[0].title, '原始标题');
+    assert.equal((await post('update', { id: 'missing' }, 404)).notFound, true);
+    const updatedAt = Date.now() + 60_000;
+    const { notice } = await post('update', { id, title: '  ' + '字'.repeat(90), category: '日程', note: '文'.repeat(550),
+      date: '2028-02-29', time: '15:10', status: 'done', updatedAt });
+    await nextChange();
+    assert.equal(notice.title.length, 60);
+    assert.equal(notice.detail.length, 500);
+    assert.equal(notice.summary.length, 40);
+    assert.equal(notice.category, '其他');
+    assert.equal(notice.deadline, '2028-02-29 15:10');
+    assert.equal(notice.updatedAt, updatedAt);
+    assert.equal(notice.status, 'done');
+    assert.ok(!('raw' in notice || 'runId' in notice));
+    assert.deepEqual((await (await fetch(endpoint, { headers })).json()).notices, [notice]);
+    const n = (await api('/api/state')).notices[0];
+    assert.ok(n.archivedAt);
+    assert.equal(n.prevStatus, 'todo');
+    assert.equal((await post('update', { id, deadline: null, status: 'new' })).notice.deadline, null);
+    await nextChange();
+    assert.equal((await api('/api/state')).notices[0].archivedAt, undefined);
+    const pc = await api('/api/notice/update', { id, title: '电脑修改', category: '志愿', deadline: '2028-02-29' });
+    await nextChange();
+    assert.deepEqual((await (await fetch(endpoint, { headers })).json()).notices, [pc.notice]);
+    assert.deepEqual(await post('delete', { id }), { ok: true, deleted: true, id });
+    await nextChange();
+    assert.deepEqual((await api('/api/state')).notices, []);
+    await post('delete', { id }, 404);
+  } finally {
+    clearTimeout(timeout);
+    abort.abort();
+    await reader.cancel().catch(() => {});
+  }
+});

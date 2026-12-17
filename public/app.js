@@ -30,14 +30,14 @@ const EXTRACT_STRENGTHS = {
 
 const app = {
   data: null,
-  mode: 'notice',          // notice | fun
+  mode: 'notice',          // notice | fun | settings
   tab: 'today',
   selectedDay: new Date(),
   calendarExpanded: false,
   funTab: 'all',
   selectedId: null,
-  settingsTab: 'groups',   // groups | ai | connect | updates
-  settingsGroupMode: 'notice', // notice | fun
+  settingsTab: 'appearance',
+  settingsGroupMode: 'notice', // notice | fun | settings
   groupCache: null,
   groupLoading: false,
   groupNeedsFda: false,
@@ -366,13 +366,16 @@ async function load({ quiet = false } = {}) {
     const wasDisconnected = app.disconnected;
     app.disconnected = false;
     app.data = data;
-    if (!app.draft) Theme.apply(data.settings?.themeColor, { persist: true });
+    if (!app.draft) {
+      Theme.apply(data.settings.themeColor, { persist: true });
+      document.documentElement.dataset.cardStyle = data.settings.cardStyle;
+    }
     render();
     afterRun(data);
     if (typeof maybeOpenOnboarding === 'function') maybeOpenOnboarding();
     if (wasDisconnected) {
       toast('已重新连上本地服务');
-      if ($('settingsDialog')?.open && app.groupError) retryGroups();
+      if (app.draft && app.groupError) retryGroups();
     }
   } catch (e) {
     if (loadId !== app.loadId) return;
@@ -455,6 +458,16 @@ function render() {
   if (!app.data) return;
   const { settings, state, env } = app.data;
 
+  const inSettings = app.mode === 'settings';
+  document.body.classList.toggle('in-settings', inSettings);
+  $('settingsView').hidden = !inSettings;
+  $('grid').hidden = inSettings;
+  if (inSettings) {
+    for (const id of ['tabs', 'dayBar', 'archiveBar', 'empty']) $(id).hidden = true;
+    renderModeSwitch();
+    refreshBackgroundStatus();
+    return;
+  }
   $('quickStrength').hidden = app.mode === 'fun';
   $('strengthBtn').textContent = EXTRACT_STRENGTHS[settings.extractStrength].label + ' ▾';
   $('nextRun').textContent = app.mode === 'fun' ? funNextRunText() : nextRunText();
@@ -591,7 +604,8 @@ function renderGrid() {
 }
 
 function cardHtml(n) {
-  const meta = CAT_META[n.category] || CAT_META['其他'];
+  const category = CATS.includes(n.category) ? n.category : '其他';
+  const meta = CAT_META[category];
   const cd = countdownOf(n.deadline);
   const hasDl = Boolean(parseDeadline(n.deadline));
   const archived = isArchived(n);
@@ -615,9 +629,9 @@ function cardHtml(n) {
     : `<span class="deadline ${hasDl ? '' : 'none'}">🕒 ${hasDl ? fmtDeadline(n.deadline) : '没有明确截止时间'}</span>`;
   const footRight = archived || agenda ? '' : `<span class="countdown ${n.status === 'todo' ? 'todo-' + cd.cls : cd.cls}">${cd.text}</span>`;
 
-  return `<article class="card cat-${meta.cls} ${statusCls}" data-id="${esc(n.id)}">
+  return `<article class="card cat-${meta.cls} ${statusCls}" data-category="${category}" data-id="${esc(n.id)}">
     <div class="card-top">
-      <span class="badge">${meta.emoji} ${esc(n.category)}</span>
+      <span class="badge">${meta.emoji} ${category}</span>
       <span class="src">${esc(n.group === 'iBetter' ? '轻松打卡' : n.group || '来源未知')}</span>
       ${check}
     </div>
@@ -724,6 +738,7 @@ function openDetail(id) {
 function closeDetail() {
   app.selectedId = null;
   $('drawer').hidden = true;
+  $('drawer').replaceChildren();
   if ($('addDrawer').hidden) $('mask').hidden = true;
 }
 
@@ -795,7 +810,12 @@ function renderDetail() {
   }
   const n = notices().find((x) => x.id === app.selectedId);
   if (!n) return closeDetail();
-  const meta = CAT_META[n.category] || CAT_META['其他'];
+  // Keep the in-progress editor across countdown ticks, polling and SSE updates.
+  const editor = $('editNotice');
+  const keepEditor = editor?.open && editor.dataset.id === n.id;
+  const scroll = $('drawer').querySelector('.drawer-body')?.scrollTop || 0;
+  const category = CATS.includes(n.category) ? n.category : '其他';
+  const meta = CAT_META[category];
   const cd = countdownOf(n.deadline);
   const hasDl = Boolean(parseDeadline(n.deadline));
   const archived = isArchived(n);
@@ -812,7 +832,7 @@ function renderDetail() {
     <div class="drawer-head">
       <div>
         <div class="d-meta">
-          <span class="badge cat-${meta.cls}">${meta.emoji} ${esc(n.category)}</span>
+          <span class="badge cat-${meta.cls}">${meta.emoji} ${category}</span>
           <span class="d-src">来自「${esc(n.group === 'iBetter' ? '轻松打卡' : n.group || '未知群')}」</span>
         </div>
         <h2 class="d-title">${esc(n.title)}</h2>
@@ -838,6 +858,17 @@ function renderDetail() {
         <div class="dl-hint">AI 拿不准的（比如「第十周」「期末」），自己定个日子就行</div>
       </div>`}
 
+      <details id="editNotice" data-id="${esc(n.id)}">
+        <summary>编辑标题、分类和备注</summary>
+        <form>
+          <label>标题<input name="title" class="s-input" maxlength="60" required value="${esc(n.title)}"></label>
+          <label>分类<select name="category" class="s-select">
+            ${CATS.map(c => `<option ${c === category ? 'selected' : ''}>${c}</option>`).join('')}
+          </select></label>
+          <label>备注<textarea name="note" class="s-input" rows="4" maxlength="500">${esc(n.detail || n.summary || '')}</textarea></label>
+          <button class="btn primary">保存修改</button>
+        </form>
+      </details>
       <div class="d-section">
         <div class="d-label">时间信息</div>
         <div class="d-text d-time">
@@ -866,12 +897,37 @@ function renderDetail() {
 
   $('closeDrawer').onclick = closeDetail;
 
+  if (keepEditor) {
+    $('editNotice').replaceWith(editor);
+    $('drawer').querySelector('.drawer-body').scrollTop = scroll;
+  } else {
+    const form = $('editNotice').querySelector('form');
+    const original = Object.fromEntries(new FormData(form));
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const patch = { id: n.id };
+      for (const [key, value] of new FormData(form)) {
+        if (value !== original[key]) patch[key] = value;
+      }
+      const submit = form.querySelector('button');
+      submit.disabled = true;
+      try {
+        const res = await api('/api/notice/update', { method: 'POST', body: JSON.stringify(patch) });
+        if (!res.ok) throw Error(res.error);
+        form.parentElement.open = false;
+        await load({ quiet: true });
+        toast('修改已保存');
+      } catch (error) { toast(error.message); }
+      finally { submit.disabled = false; }
+    };
+  }
+
   const saveDl = $('saveDl');
   if (saveDl) {
     saveDl.onclick = async () => {
       const v = $('dlInput').value;
       const n2 = notices().find((x) => x.id === n.id);
-      const res = await api('/api/notice', {
+      const res = await api('/api/notice/update', {
         method: 'POST',
         body: JSON.stringify({ id: n.id, deadline: v ? v.replace('T', ' ') : null }),
       });
@@ -892,11 +948,44 @@ function renderDetail() {
   };
 }
 
-// ── 设置弹窗 ──────────────────────────────────────────────
-function openSettings() {
+// ── 设置页面 ──────────────────────────────────────────────
+const settingsSections = {
+  appearance: ['外观与显示', 'M3 4h18v13H3z M8 21h8 M12 17v4'],
+  ai: ['AI 与整理策略', 'M10 4Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 4Z M19 2v6 M16 5h6'],
+  wechat: ['微信与群聊监听', 'M4 16a8 8 0 1 1 4 3L3 21z M8 11h.1 M12 11h.1 M16 11h.1'],
+  automation: ['定时与后台提醒', 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0 M12 7v5l3 2'],
+  phone: ['手机互联与推送', 'M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2Z M11 18h2'],
+  system: ['系统与更新', 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0 M12 17V7 M8 11l4-4 4 4'],
+};
+
+const shortSectionNames = { appearance: '外观', ai: 'AI', wechat: '微信', automation: '定时', phone: '手机', system: '系统' };
+
+function showSettingsSection(key) {
+  const next = Object.hasOwn(settingsSections, key) ? key : 'appearance';
+  app.settingsTab = next;
+  for (const b of $('settingsTabs').querySelectorAll('[data-stab]')) {
+    const active = b.dataset.stab === next;
+    b.classList.toggle('on', active);
+    b.setAttribute('aria-pressed', active);
+    if (active) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  for (const p of $('settingsBody').querySelectorAll('[data-spane]')) p.hidden = p.dataset.spane !== next;
+  if (next === 'wechat') loadGroups();
+  if (next === 'phone') {
+    if (app.draft.phone) app.draft.phone.refresh();
+    else app.draft.phone = mountPhoneSettings($('phonePane'), toast);
+  }
+  scrollTo(0, 0);
+}
+
+function openSettings(section = 'appearance') {
+  const key = ({ groups: 'wechat', updates: 'system', connect: 'phone' })[section] || section;
+  if (app.draft) return showSettingsSection(key);
   const s = app.data?.settings;
-  const dlg = $('settingsDialog');
-  if (!s || dlg.open) return;
+  if (!s) return;
+  closeDetail();
+  toggleStrength(false);
+  app.settingsGroupMode = app.mode === 'fun' ? 'fun' : 'notice';
   const themeColor = Theme.normalize(s.themeColor);
   app.draft = {
     times: [...(s.times || [])],
@@ -906,45 +995,44 @@ function openSettings() {
     updateMirror: s.updateMirror || '',
     extractStrength: Object.hasOwn(EXTRACT_STRENGTHS, s.extractStrength) ? s.extractStrength : 'standard',
     themeColor,
-    savedThemeColor: themeColor,
+    cardStyle: s.cardStyle,
+    previousMode: app.mode,
     background: Object.fromEntries(['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices',
       'notifyOnOrganizeError', 'notifyBeforeDeadline'].map(key => [key, s[key]])),
     minutes: [...s.deadlineReminderMinutes],
   };
+  app.mode = 'settings';
+  render();
   renderSettings();
-  dlg.showModal();
-  loadGroups();
+  showSettingsSection(key);
 }
 
-function closeSettings() {
-  if (app.draft?.saving) return false;
-  const dlg = $('settingsDialog');
-  discardSettingsDraft();
-  if (dlg?.open) dlg.close();
+function closeSettings(force = false) {
+  const d = app.draft;
+  if (!d) return true;
+  if (d.saving) return false;
+  if (d.phone?.dirtyAddresses() && !confirm('手机连接地址尚未保存，确定放弃地址修改？')) return false;
+  if (!force && d.isDirty() && !confirm('设置尚未保存。确定放弃修改并离开？取消可返回保存。')) return false;
+  d.phone?.destroy();
+  Theme.apply(app.data.settings.themeColor);
+  document.documentElement.dataset.cardStyle = app.data.settings.cardStyle;
+  app.mode = d.previousMode;
+  app.draft = null;
+  $('settingsBody').replaceChildren();
+  $('settingsActions').hidden = true;
+  render();
+  scrollTo(0, 0);
   return true;
 }
-
-function discardSettingsDraft() {
-  if (app.draft) Theme.apply(app.draft.savedThemeColor);
-  app.draft = null;
-}
-
-ModalQueue.bindBackdropClose($('settingsDialog'), { onClose: closeSettings });
-$('settingsDialog').addEventListener('cancel', (event) => {
-  event.preventDefault();
-  closeSettings();
-});
-$('settingsDialog').addEventListener('close', () => {
-  if (!$('settingsDialog').open) discardSettingsDraft();
-});
 
 function updateSettingsGroupListUi() {
   const listEl = $('settingsGrpList');
   if (listEl) listEl.innerHTML = renderSettingsGroupListHtml();
   const d = app.draft;
   if (d) {
-    if ($('settingsGrpNoticeTab')) $('settingsGrpNoticeTab').textContent = `📚 通知群 (${d.groups.length})`;
-    if ($('settingsGrpFunTab')) $('settingsGrpFunTab').textContent = `🎮 娱乐群 (${d.funGroups.length})`;
+    d.updateGroupAction?.();
+    if ($('settingsGrpNoticeTab')) $('settingsGrpNoticeTab').textContent = `通知群 (${d.groups.length})`;
+    if ($('settingsGrpFunTab')) $('settingsGrpFunTab').textContent = `娱乐群 (${d.funGroups.length})`;
   }
 }
 
@@ -982,7 +1070,7 @@ async function loadGroups({ force = false } = {}) {
   return !app.groupError;
 }
 
-// 供设置弹窗里的「🔄 刷新群聊」与「重试」按钮调用
+// 供设置页面里的「🔄 刷新群聊」与「重试」按钮调用
 async function retryGroups() {
   const btn = $('settingsGrpRefresh');
   if (app.groupLoading) return;
@@ -1033,7 +1121,8 @@ function groupEmptyHtml() {
       </div>
     </div>`;
   }
-  if (!app.groupError) return '<div class="grp-empty">正在读取微信群列表…</div>';
+  if (!app.groupError) return app.groupCache && !app.groupLoading
+    ? '<div class="grp-empty">暂无可选群聊</div>' : '<div class="grp-empty">正在读取微信群列表…</div>';
   return `<div class="grp-empty">读取失败：${esc(app.groupError)}<br/><button class="btn ghost" onclick="retryGroups()" style="margin-top:10px;padding:6px 14px">重试</button></div>`;
 }
 
@@ -1050,6 +1139,7 @@ function renderSettingsGroupListHtml() {
     query: app.groupQuery,
     emptyHtml: groupEmptyHtml(),
     checkboxAttr: 'data-sgwxid',
+    maxItems: all.length,
   });
 }
 
@@ -1057,19 +1147,10 @@ function renderSettings() {
   const d = app.draft;
   if (!d) return;
   const env = app.data?.env || {};
-  const tab = app.settingsTab || 'groups';
   const activePid = env.provider || 'deepseek';
 
-  $('settingsBody').innerHTML = `
-    <div class="seg settings-tabs" id="settingsTabs" role="tablist">
-      <button type="button" class="${tab === 'groups' ? 'on' : ''}" data-stab="groups">群聊与定时</button>
-      <button type="button" class="${tab === 'ai' ? 'on' : ''}" data-stab="ai">AI 渠道</button>
-      <button type="button" class="${tab === 'connect' ? 'on' : ''}" data-stab="connect">联动与向导</button>
-      <button type="button" class="${tab === 'updates' ? 'on' : ''}" data-stab="updates">更新与日志</button>
-    </div>
-
-    <!-- 1. 群聊与定时 -->
-    <div class="settings-pane" data-spane="groups" ${tab === 'groups' ? '' : 'hidden'}>
+  const panes = {
+    appearance: `
       <div class="s-block">
         <div class="s-title" id="themeColorTitle">主题色</div>
         <div class="theme-options" id="themeOptions" role="group" aria-labelledby="themeColorTitle">
@@ -1084,48 +1165,18 @@ function renderSettings() {
         </div>
       </div>
       <div class="s-block">
-        <div class="s-title">👥 监听哪些群</div>
-        ${renderGroupPickerHtml({
-          idPrefix: 'settingsGrp',
-          activeMode: app.settingsGroupMode,
-          noticeCount: d.groups.length,
-          funCount: d.funGroups.length,
-          query: app.groupQuery,
-          listHtml: renderSettingsGroupListHtml(),
-        })}
-      </div>
-
-      <div class="s-block">
-        <div class="s-title">⏰ 自动整理与范围</div>
-        <div class="s-desc">到点自动读取群消息并整理通知。可以添加多个时刻。</div>
-        <div class="chips" id="timeChips">
-          ${d.times.map((t) => `<span class="time-chip">${t}<button type="button" data-del="${t}">×</button></span>`).join('')}
-          <input type="time" id="newTime" value="08:00" />
-          <button type="button" class="btn ghost" id="addTime" style="padding:8px 14px">+ 添加</button>
+        <div class="s-title">卡片配色</div>
+        <p>同时应用于「今日」和「日程」。</p>
+        <div class="card-options">
+          ${[['white', '纯白卡片'], ['category', '按待办类型着色']].map(([value, label]) => `
+            <button type="button" data-style="${value}" aria-pressed="${d.cardStyle === value}">
+              <strong>${label}</strong>
+              ${[['作业', '提交实验报告'], ['通知', '确认选课结果'], ['活动', '读书分享会']].map(([cat, title]) => `
+                <span class="mini" data-category="${cat}"><small>${cat}</small>${title}<span class="mini-action">加入待办</span></span>`).join('')}
+            </button>`).join('')}
         </div>
-        <div style="margin-top:12px" class="seg" id="daysSeg">
-          <button type="button" data-days="daily" class="${d.days === 'daily' ? 'on' : ''}">每天</button>
-          <button type="button" data-days="weekday" class="${d.days === 'weekday' ? 'on' : ''}">仅工作日</button>
-        </div>
-        <div class="settings-inline-grid" style="margin-top:14px">
-          <label>
-            <span>🔎 往回看多久</span>
-            <select class="s-select" id="lookback">
-              ${[[6,'最近 6 小时'],[12,'最近 12 小时'],[24,'最近 1 天'],[48,'最近 2 天'],[72,'最近 3 天'],[168,'最近 7 天'],[720,'最近 30 天'],[8760,'全部历史']].map(([h, label]) => `<option value="${h}" ${Number(app.data.settings.lookbackHours) === h ? 'selected' : ''}>${label}</option>`).join('')}
-            </select>
-          </label>
-          <label>
-            <span>📅 学期第一周周一（可选）</span>
-            <input type="date" class="s-input" id="termStart" value="${app.data.settings.termStart || ''}" />
-          </label>
-        </div>
-        <p class="hint" id="scheduleSummary"></p>
-      </div>
-      ${$('backgroundSettings').innerHTML}
-    </div>
-
-    <!-- 2. AI 渠道 -->
-    <div class="settings-pane" data-spane="ai" ${tab === 'ai' ? '' : 'hidden'}>
+      </div>`,
+    ai: `
       <div class="s-block">
         <div class="s-title" id="extractStrengthTitle">模型检索强度</div>
         <div class="seg extract-strength" id="extractStrength" role="group" aria-labelledby="extractStrengthTitle" aria-describedby="extractStrengthDesc">
@@ -1134,10 +1185,11 @@ function renderSettings() {
             aria-pressed="${value === d.extractStrength}">${label}</button>`).join('')}
         </div>
         <div class="s-desc strength-desc" id="extractStrengthDesc" aria-live="polite">${EXTRACT_STRENGTHS[d.extractStrength].description}</div>
-        <div class="s-desc">消息较早时可延长「往回看多久」。图片里的文字可粘贴整理${env.ocrAvailable ? '，也可开启「读取群里的图片文字」' : ''}。</div>
+        <p id="strengthParams"></p>
+        <div class="s-desc">消息较早时可延长回看范围。图片里的文字可粘贴整理${env.ocrAvailable ? '，也可开启「读取群里的图片文字」' : ''}。</div>
       </div>
       <div class="s-block">
-        <div class="s-title">🤖 模型渠道商（默认 DeepSeek）</div>
+        <div class="s-title">AI 渠道</div>
         <div class="s-desc">通知提取与娱乐群总结都会使用当前选择的渠道；各渠道的 Key 独立保存在本机，切换不丢失。</div>
         <div class="ai-status-row">
           <span class="ai-status-name">${providerIconHtml(activePid, 20)}<span>当前：<strong>${esc(env.providerFullName || 'DeepSeek')}</strong> ${env.ready ? '<span class="ok-dot">● 已就绪</span>' : '<span class="warn-dot">● 待配置</span>'}</span></span>
@@ -1176,46 +1228,63 @@ function renderSettings() {
         </div>
         <div class="setup-feedback" id="settingsAiFeedback" hidden></div>
       </div>
-    </div>
-
-    <!-- 3. 联动与向导 -->
-    <div class="settings-pane" data-spane="connect" ${tab === 'connect' ? '' : 'hidden'}>
-      <div class="s-block wizard-banner-block">
-        <div class="wizard-banner">
-          <div>
-            <div class="s-title" style="margin-bottom:4px">🧭 4 步配置向导与环境体检</div>
-            <div class="s-desc" style="margin-bottom:0">
-              本地微信 ${env.wechatReady ? '<span class="ok-dot">● 已就绪</span>' : '<span class="warn-dot">● 待配置</span>'} ·
-              AI ${env.ready ? `<span class="ok-dot">● ${esc(env.providerName || 'DeepSeek')}</span>` : '<span class="warn-dot">● 待配置</span>'} ·
-              群聊 ${(d.groups.length + d.funGroups.length) ? `<span class="ok-dot">● 已选 ${d.groups.length + d.funGroups.length} 个</span>` : '<span class="warn-dot">● 未选</span>'}
-            </div>
-          </div>
-          <button type="button" class="btn primary" id="openWizardFromSettings">打开向导</button>
+      <div class="s-block">
+          <label>
+            <span>消息回看范围</span>
+            <select class="s-select" id="lookback">
+              ${[[6,'最近 6 小时'],[12,'最近 12 小时'],[24,'最近 1 天'],[48,'最近 2 天'],[72,'最近 3 天'],[168,'最近 7 天'],[720,'最近 30 天'],[8760,'全部历史']].map(([h, label]) => `<option value="${h}" ${Number(app.data.settings.lookbackHours) === h ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>
+          </label>
+      </div>`,
+    wechat: `
+      <div class="s-block">
+        <div class="s-title">本机微信环境</div>
+        <div class="chips">
+          <span>${env.wechatReady ? '已就绪' : '待配置'}</span>
+          <button class="btn ghost" id="openWizardFromSettings">打开 4 步配置向导</button>
+          ${env.platform === 'darwin' ? macFdaButtonsHtml() : ''}
         </div>
+      </div>
+      <div class="s-block">
+        <div class="s-title">监听群聊</div>
+        <button class="btn ghost" id="chooseAll">全选当前列表</button>
+        ${renderGroupPickerHtml({
+          idPrefix: 'settingsGrp',
+          activeMode: app.settingsGroupMode,
+          noticeCount: d.groups.length,
+          funCount: d.funGroups.length,
+          query: app.groupQuery,
+          listHtml: renderSettingsGroupListHtml(),
+        })}
       </div>
 
       <div class="s-block">
-        <div class="wizard-card">
-          <div class="wizard-card-head" style="margin-bottom:6px">
-            <div>
-              <div class="wizard-card-title">📱 连接手机「轻松打卡」</div>
-              <div class="wizard-card-desc" id="bridgeSummary"></div>
-            </div>
-            <a class="btn ghost" href="/bridge.html">管理连接 ↗</a>
-          </div>
-          <div class="top-actions">
-            <button class="btn primary" id="copyPair" type="button">复制配对口令</button>
-            <button class="btn ghost" id="testPhone" type="button">发送测试推送</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 4. 更新与日志 -->
-    <div class="settings-pane" data-spane="updates" ${tab === 'updates' ? '' : 'hidden'}>
+          <label>
+            <span>学期第一周周一（可选）</span>
+            <input type="date" class="s-input" id="termStart" value="${app.data.settings.termStart || ''}" />
+          </label>
+      </div>`,
+    automation: `
       <div class="s-block">
-        <div class="s-title">🔄 应用更新</div>
-        <div class="s-desc">当前版本 <strong>v${esc(env.version || '—')}</strong> · 每次打开应用都会自动检测新版本</div>
+        <div class="s-title">自动整理</div>
+        <div class="s-desc">到点自动读取群消息并整理通知。可以添加多个时刻。</div>
+        <div class="chips" id="timeChips">
+          <div id="timeList" class="chips">${d.times.map((t) => `<span class="time-chip">${t}<button type="button" data-del="${t}">×</button></span>`).join('')}</div>
+          <input type="time" id="newTime" value="08:00" />
+          <button type="button" class="btn ghost" id="addTime" style="padding:8px 14px">+ 添加</button>
+        </div>
+        <div style="margin-top:12px" class="seg" id="daysSeg">
+          <button type="button" data-days="daily" class="${d.days === 'daily' ? 'on' : ''}">每天</button>
+          <button type="button" data-days="weekday" class="${d.days === 'weekday' ? 'on' : ''}">仅工作日</button>
+        </div>
+        <p id="scheduleSummary"></p>
+      </div>
+      ${$('backgroundSettings').innerHTML}`,
+    phone: $('phoneSettings').innerHTML,
+    system: `
+      <div class="s-block">
+        <div class="s-title">应用更新</div>
+        <div class="s-desc">当前版本 <strong>v${esc(env.version || '—')}</strong></div>
         <label class="inline-toggle"><input type="checkbox" id="autoCheckUpdate" /> 进入应用时自动检查更新</label>
         <div style="margin-top:12px">
           <div class="s-desc" style="margin-bottom:6px">更新加速镜像（macOS 与 Windows 默认走镜像加速，失败自动切换备用镜像或直连）</div>
@@ -1229,19 +1298,35 @@ function renderSettings() {
         </div>
         <div class="ai-action-row">
           <button type="button" class="btn primary" id="checkUpdateBtn">立即检查更新</button>
-          <button type="button" class="btn ghost" id="openAnnFromSettings">查看更新公告</button>
+          <button type="button" class="btn ghost" id="openAnnFromSettings">查看更新与公告</button>
+          <button class="btn ghost" id="systemWizard">重新运行首次配置向导</button>
         </div>
       </div>
 
       <div class="s-block">
         <details class="prompt-preview" open>
-          <summary>📋 最近整理记录（近 5 次）</summary>
+          <summary>最近整理记录（近 5 次）</summary>
           <div class="run-log" style="margin-top:8px">${renderRunLog()}</div>
         </details>
       </div>
-    </div>
-  `;
-
+    `,
+  };
+  $('settingsBody').innerHTML = `
+    <aside>
+      <h1>设置</h1>
+      <nav id="settingsTabs" aria-label="设置分类">
+        ${Object.entries(settingsSections).map(([key, [title, path]]) => `
+          <button type="button" data-stab="${key}" aria-label="${title}">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+              stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>
+            <span>${title}</span><span class="short-name">${shortSectionNames[key]}</span>
+          </button>`).join('')}
+      </nav>
+    </aside>
+    ${Object.entries(panes).map(([key, content]) => `
+      <section class="settings-pane" id="${key}Pane" data-spane="${key}" hidden>
+        <h2>${settingsSections[key][0]}</h2>${content}
+      </section>`).join('')}`;
   bindSettings();
 }
 
@@ -1285,12 +1370,10 @@ window.__qingsongNavigate = async function (payload) {
   await load({ quiet: true });
   if (!app.data) return;
   if (payload.tab === 'settings') {
-    app.settingsTab = payload.stab === 'ai' ? 'ai' : 'updates';
-    if ($('settingsDialog').open) $('settingsTabs').querySelector('[data-stab="' + app.settingsTab + '"]').click();
-    else openSettings();
+    openSettings(payload.stab || 'system');
     return;
   }
-  if ($('settingsDialog').open) closeSettings();
+  if (!closeSettings()) return;
   app.mode = 'notice';
   app.tab = 'all';
   render();
@@ -1315,33 +1398,17 @@ function bindSettings() {
   minutes.onchange = () => { d.minutes = [...minutes.querySelectorAll(':checked')].map(i => Number(i.value)); };
   $('testReminder').onclick = testReminder;
 
-  function showConnection(s) {
-    $('bridgeSummary').textContent = '跨网加密通道 · ' + ({ connected: '已连接', connecting: '连接中', error: '重连中' }[s?.relayStatus] || '未开启') +
-      (s?.listening ? '　局域网直连 · ' + s.port : '　可在管理页设置配对和定时汇总');
-    $('testPhone').disabled = !s?.enabled || !s?.relayEnabled;
+  function updateStrengthParams() {
+    const p = app.data.env.strengthParams?.[d.extractStrength];
+    if (p) $('strengthParams').textContent = `每群最多 ${Math.max(app.data.settings.limitPerGroup, p.minLimitPerGroup)} 条消息 · 每批最多 ${p.maxItems} 项 · 输出上限 ${p.maxTokens} Token`;
   }
-  showConnection(app.data.bridge);
-  api('/api/bridge/info').then(s => { if ($('bridgeSummary') && s.ok) showConnection(s); }).catch(() => {});
-  $('copyPair').onclick = async () => {
-    try {
-      const s = await api('/api/bridge/info');
-      if (!s.ok) throw Error();
-      await navigator.clipboard.writeText(s.pairingUri);
-      toast('已复制配对口令，请勿转发');
-    } catch { toast('请前往管理页扫码配对'); }
-  };
-  $('testPhone').onclick = async () => {
-    try {
-      const s = await api('/api/bridge/push-test', { method: 'POST', body: '{}' });
-      toast(s.ok ? '测试推送已发往加密信箱' : s.error);
-    } catch (error) { toast(error.message); }
-  };
-
+  updateStrengthParams();
   const strengthControl = $('extractStrength');
   strengthControl.addEventListener('click', (event) => {
     const button = event.target.closest('[data-strength]');
     if (!button) return;
     d.extractStrength = button.dataset.strength;
+    updateStrengthParams();
     for (const option of strengthControl.querySelectorAll('[data-strength]')) {
       const selected = option === button;
       option.classList.toggle('on', selected);
@@ -1367,31 +1434,58 @@ function bindSettings() {
   $('themePicker').addEventListener('input', (event) => previewTheme(event.target.value));
   $('resetTheme').onclick = () => previewTheme(Theme.DEFAULT);
 
-  $('settingsTabs')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-stab]');
-    if (!btn) return;
-    const next = btn.dataset.stab;
-    app.settingsTab = next;
-    for (const b of $('settingsTabs').querySelectorAll('[data-stab]')) {
-      b.classList.toggle('on', b.dataset.stab === next);
-    }
-    for (const p of $('settingsBody').querySelectorAll('[data-spane]')) {
-      p.hidden = p.dataset.spane !== next;
-    }
-  });
-
+  $('settingsTabs').onclick = e => {
+    const button = e.target.closest('[data-stab]');
+    if (button) showSettingsSection(button.dataset.stab);
+  };
+  for (const button of $('appearancePane').querySelectorAll('[data-style]')) {
+    button.onclick = () => {
+      document.documentElement.dataset.cardStyle = d.cardStyle = button.dataset.style;
+      for (const option of $('appearancePane').querySelectorAll('[data-style]')) {
+        option.setAttribute('aria-pressed', option === button);
+      }
+    };
+  }
+  function renderTimes() {
+    $('timeList').innerHTML = d.times.map(t => `<span class="time-chip">${t}<button type="button" aria-label="删除 ${t}" data-del="${t}">×</button></span>`).join('');
+    $('scheduleSummary').textContent = '保存后将按新计划整理';
+  }
   $('addTime').onclick = () => {
     const v = $('newTime').value;
-    if (v && !d.times.includes(v)) { d.times.push(v); d.times.sort(); renderSettings(); }
+    if (v && !d.times.includes(v)) { d.times.push(v); d.times.sort(); renderTimes(); }
   };
-  $('timeChips').addEventListener('click', (e) => {
-    const t = e.target.dataset?.del;
-    if (t) { d.times = d.times.filter((x) => x !== t); renderSettings(); }
-  });
-  $('daysSeg').onclick = (e) => {
-    const v = e.target.dataset?.days;
-    if (v) { d.days = v; renderSettings(); }
+  $('timeChips').onclick = e => {
+    const t = e.target.dataset.del;
+    if (t) { d.times = d.times.filter(x => x !== t); renderTimes(); }
   };
+  $('daysSeg').onclick = e => {
+    const v = e.target.dataset.days;
+    if (!v) return;
+    d.days = v;
+    for (const b of $('daysSeg').children) b.classList.toggle('on', b.dataset.days === v);
+    renderTimes();
+  };
+
+  $('chooseAll').onclick = () => {
+    const key = app.settingsGroupMode === 'fun' ? 'funGroups' : 'groups';
+    const visible = new Set([...$('settingsGrpList').querySelectorAll('[data-sgwxid]')].map(cb => cb.dataset.sgwxid));
+    const selected = new Map(d[key].map(g => [g.wxid, g]));
+    const clear = [...visible].every(id => selected.has(id));
+    for (const g of app.groupCache || []) {
+      if (!visible.has(g.wxid)) continue;
+      if (clear) selected.delete(g.wxid);
+      else selected.set(g.wxid, { wxid: g.wxid, name: g.display });
+    }
+    d[key] = [...selected.values()];
+    updateSettingsGroupListUi();
+  };
+  function updateGroupAction() {
+    const boxes = [...$('settingsGrpList').querySelectorAll('[data-sgwxid]')];
+    $('chooseAll').disabled = !boxes.length;
+    $('chooseAll').textContent = boxes.length && boxes.every(box => box.checked) ? '取消全选' : '全选当前列表';
+  }
+  d.updateGroupAction = updateGroupAction;
+  updateGroupAction();
 
   $('settingsGrpMode')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-gmode]');
@@ -1404,11 +1498,13 @@ function bindSettings() {
       ? '勾选游戏群、吃喝群、闲聊群，AI 会生成像真人群友复盘一样的省流群聊总结。'
       : '勾选班群、学院通知群、作业群等，AI 会自动提取截止时间和待办卡片。';
     $('settingsGrpList').innerHTML = renderSettingsGroupListHtml();
+    updateGroupAction();
   });
 
   $('settingsGrpSearch')?.addEventListener('input', (e) => {
     app.groupQuery = e.target.value;
     $('settingsGrpList').innerHTML = renderSettingsGroupListHtml();
+    updateGroupAction();
   });
 
   $('settingsGrpRefresh')?.addEventListener('click', () => {
@@ -1427,8 +1523,9 @@ function bindSettings() {
     } else {
       d[key] = d[key].filter((x) => x.wxid !== wxid);
     }
-    $('settingsGrpNoticeTab').textContent = `📚 通知群 (${d.groups.length})`;
-    $('settingsGrpFunTab').textContent = `🎮 娱乐群 (${d.funGroups.length})`;
+    updateGroupAction();
+    $('settingsGrpNoticeTab').textContent = `通知群 (${d.groups.length})`;
+    $('settingsGrpFunTab').textContent = `娱乐群 (${d.funGroups.length})`;
   });
 
   const providerSel = $('aiProvider');
@@ -1478,6 +1575,7 @@ function bindSettings() {
     const btn = e.target.closest('[data-settings-model]');
     if (btn) $('apiModel').value = btn.dataset.settingsModel;
   });
+  $('systemWizard').onclick = () => $('openWizardFromSettings').click();
   $('openWizardFromSettings')?.addEventListener('click', () => {
     if (closeSettings() && typeof openSetupDialog === 'function') openSetupDialog({ step: 1 });
   });
@@ -1485,7 +1583,7 @@ function bindSettings() {
     if (closeSettings() && typeof openSetupDialog === 'function') openSetupDialog({ step: 2 });
   });
   $('openAnnFromSettings')?.addEventListener('click', () => {
-    if (closeSettings()) openAnnouncements();
+    openAnnouncements();
   });
   $('settingsWorkbuddyLogin')?.addEventListener('click', async () => {
     const fb = $('settingsAiFeedback');
@@ -1532,10 +1630,10 @@ function bindSettings() {
     });
   }
 
-  $('saveSettings').onclick = async () => {
-    if (d.saving) return;
+  function readDraft() {
     const pid = $('aiProvider')?.value || 'deepseek';
-    const body = {
+    return {
+      cardStyle: d.cardStyle,
       times: d.times,
       days: d.days,
       groups: d.groups,
@@ -1554,7 +1652,23 @@ function bindSettings() {
       onboardingDone: true,
       updateMirror: $('updateMirror')?.value.trim() || '',
     };
+  }
+  const initial = structuredClone(readDraft());
+  d.isDirty = () => JSON.stringify(initial) !== JSON.stringify(readDraft());
+  const refreshActions = () => {
+    if (app.draft === d) $('settingsActions').hidden = !d.isDirty();
+  };
+  $('settingsBody').oninput = $('settingsBody').onchange = $('settingsBody').onclick = refreshActions;
+  refreshActions();
+  $('saveSettings').onclick = async () => {
+    if (d.saving) return;
+    const values = readDraft();
+    const body = Object.fromEntries(Object.entries(values).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(initial[key])));
+    if (body.aiProvider && body.aiProvider !== 'workbuddy') {
+      for (const key of ['apiKey', 'apiBaseUrl', 'apiModel']) body[key] = values[key];
+    }
     d.saving = true;
+    $('settingsBody').inert = true;
     $('saveSettings').disabled = true;
     try {
       const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
@@ -1566,20 +1680,24 @@ function bindSettings() {
           app.data.env = { ...app.data.env, ready: true, apiConfigured: true, deepseekConfigured: true };
         }
       }
-      d.savedThemeColor = Theme.normalize(res.settings.themeColor);
-      Theme.apply(d.savedThemeColor, { persist: true });
-      d.saving = false;
+      Theme.apply(res.settings.themeColor, { persist: true });
+      try { localStorage.setItem('cardStyle', res.settings.cardStyle); } catch {}
+      Object.assign(initial, structuredClone(values));
+      refreshActions();
       toast('设置已保存');
-      closeSettings();
       await load({ quiet: true });
     } catch (error) {
       toast(error.message || '保存失败');
     } finally {
       d.saving = false;
+      $('settingsBody').inert = false;
       $('saveSettings').disabled = false;
     }
   };
-  $('cancelSettings').onclick = closeSettings;
+  $('cancelSettings').onclick = () => {
+    const tab = app.settingsTab;
+    if (closeSettings(true)) openSettings(tab);
+  };
 }
 
 // ── 杂项 ──────────────────────────────────────────────────
@@ -1650,6 +1768,8 @@ $('setupStripClose')?.addEventListener('click', () => {
 $('modeSwitch').addEventListener('click', (e) => {
   const button = e.target.closest('[data-mode]');
   if (!button || button.classList.contains('on')) return;
+  if (button.dataset.mode === 'settings') return openSettings();
+  if (!closeSettings()) return;
   app.mode = button.dataset.mode;
   if (button.dataset.view) app.tab = button.dataset.view;
   closeDetail();
@@ -1699,7 +1819,7 @@ $('runBtn').onclick = async () => {
     if (typeof openSetupDialog === 'function') {
       openSetupDialog({ step: 2, reason: '整理前请先完成第 2 步：填入 DeepSeek 等模型 API Key，或选择账号登录。' });
     } else {
-      openSettings();
+      openSettings('ai');
       toast('请先配置 AI 整理渠道');
     }
     return;
@@ -1707,14 +1827,14 @@ $('runBtn').onclick = async () => {
   const providerName = app.data.env?.providerName || 'DeepSeek';
   try {
     if (app.mode === 'fun') {
-      if (!(app.data.settings.funGroups || []).length) { openSettings(); toast('先选几个娱乐群'); return; }
+      if (!(app.data.settings.funGroups || []).length) { openSettings('groups'); toast('先选几个娱乐群'); return; }
       const res = await api('/api/fun/run', { method: 'POST' });
       if (res.ok) { toast(`正在由 ${res.providerName || providerName} 总结娱乐群…`); load({ quiet: true }); }
       else if (res.needsSetup && typeof openSetupDialog === 'function') openSetupDialog({ reason: res.error });
       else toast(res.error || '开始失败');
       return;
     }
-    if (!(app.data.settings.groups || []).length) { openSettings(); toast('先选几个要整理的群'); return; }
+    if (!(app.data.settings.groups || []).length) { openSettings('groups'); toast('先选几个要整理的群'); return; }
     const res = await api('/api/run', { method: 'POST' });
     if (res.ok) { toast(`正在由 ${res.providerName || providerName} 整理…`); load({ quiet: true }); }
     else if (res.needsSetup && typeof openSetupDialog === 'function') openSetupDialog({ reason: res.error });
@@ -1728,6 +1848,7 @@ function toggleStrength(open) {
   $('strengthMenu').hidden = !open;
   $('strengthBtn').setAttribute('aria-expanded', open);
   if (!open) return;
+  placeStrengthMenu();
   const hints = ['明确的截止与行动要求', '日常教务通知和待办', '短提醒和分阶段通知', '引用、文件标题和更多短消息'];
   $('strengthMenu').replaceChildren(...Object.entries(EXTRACT_STRENGTHS).map(([key, item], i) => {
     const button = document.createElement('button');
@@ -1740,7 +1861,7 @@ function toggleStrength(open) {
         const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ extractStrength: key }) });
         if (!result.ok) throw Error(result.error);
         app.data.settings = result.settings;
-        if ($('settingsDialog').open) $('extractStrength').querySelector('[data-strength=' + key + ']').click();
+        if (app.draft) $('extractStrength').querySelector('[data-strength=' + key + ']').click();
         render();
         toast('检索强度已切换为「' + item.label + '」');
       } catch (error) { toast(error.message); }
@@ -1749,27 +1870,32 @@ function toggleStrength(open) {
     return button;
   }));
 }
+function placeStrengthMenu() {
+  const menu = $('strengthMenu');
+  if (menu.hidden) return;
+  const right = $('quickStrength').getBoundingClientRect().left + menu.offsetWidth;
+  menu.style.left = Math.min(0, document.documentElement.clientWidth - right - 12) + 'px';
+}
+addEventListener('resize', placeStrengthMenu);
 $('strengthBtn').onclick = () => { if (app.data) toggleStrength($('strengthMenu').hidden); };
 document.addEventListener('click', e => { if (!e.target.closest('#quickStrength')) toggleStrength(false); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleStrength(false); });
-$('settingsBtn').onclick = openSettings;
 $('annBtn').onclick = () => {
   if ($('annDialog')?.open) closeAnnouncements();
   else openAnnouncements();
 };
 $('closeAnn').onclick = closeAnnouncements;
 $('annOk').onclick = closeAnnouncements;
-$('closeSettings').onclick = closeSettings;
 $('clearArchiveBtn').onclick = clearArchive;
 $('emptyAction').onclick = () => {
   if (app.mode === 'notice' && app.tab === 'today') { $('addBtn').click(); return; }
   if (app.mode === 'fun') {
-    if (!(app.data?.settings?.funGroups || []).length) openSettings();
+    if (!(app.data?.settings?.funGroups || []).length) openSettings('groups');
     else $('runBtn').click();
     return;
   }
   if (app.tab === 'archive') { app.tab = 'all'; render(); return; }
-  if (!(app.data?.settings?.groups || []).length) openSettings();
+  if (!(app.data?.settings?.groups || []).length) openSettings('groups');
   else $('runBtn').click();
 };
 
@@ -1960,7 +2086,7 @@ async function loadAnnouncements() {
     sessionStorage.setItem('qs_ann_auto', '1');
     ModalQueue.enqueue(3, 'announcement', () => {
       if (document.body.classList.contains('onboarding-locked')) return;
-      if (!$('settingsDialog')?.open && $('drawer').hidden && $('addDrawer').hidden) {
+      if (!app.draft && $('drawer').hidden && $('addDrawer').hidden) {
         openAnnouncements();
       }
     });
@@ -1969,5 +2095,7 @@ async function loadAnnouncements() {
 
 // ── 启动 ──────────────────────────────────────────────────
 load();
+const noticeEvents = new EventSource('/api/desktop/stream');
+noticeEvents.addEventListener('notices', () => load({ quiet: true }));
 loadAnnouncements();
 app.tickTimer = setInterval(updateCountdowns, 20000);
