@@ -1,7 +1,7 @@
 {
-  "version": "1.4.1",
+  "version": "1.4.2",
   "releasedAt": "2026-12-17",
-  "notes": "新增独立设置页与按类型着色的日程卡片。支持电脑和手机双向编辑、删除日程，修复检索强度菜单被遮挡的问题。",
+  "notes": "换装 Apple 极简黑白陶瓷风应用图标（与手机端轻松打卡成套统一），优化顶栏图标与托盘多尺寸清晰度。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }
