@@ -185,7 +185,10 @@ function nextRunText() {
   const today = new Date();
   const label = localDayKey(date) === localDayKey(today) ? '今天' :
     localDayKey(date) === localDayKey(dayAtOffset(today, 1)) ? '明天' : `${date.getMonth() + 1}月${date.getDate()}日`;
-  return `下次整理 ${label} ${clock(date)}`;
+  const { wecom, wechat } = scheduler.waiting || {};
+  return [`下次整理 ${label} ${clock(date)}`,
+    wechat && `微信 ${wechat} 个会话待补读，请保持登录`,
+    wecom && `企微 ${wecom} 个会话待补读，请双击打开独立窗口`].filter(Boolean).join(' · ');
 }
 
 function refreshBackgroundStatus() {
@@ -310,13 +313,12 @@ async function api(path, opts = {}) {
   }
 }
 
-let prevRunning = false;
 let lastSeenRunId = null;   // 已提示过的整理批次；首次加载只记录不提示
 let lastSeenFunRunAt = null;
 
 function afterRun(data) {
   const running = Boolean(data.state?.running);
-  prevRunning = running;
+  if(lastSeenRunId===null && (running || !data.state?.lastResult)) lastSeenRunId='';
   if (!running) {
     const r = data.state?.lastResult;
     if (r && r.runId) {
@@ -325,7 +327,9 @@ function afterRun(data) {
         lastSeenRunId = r.runId;
       } else if (r.runId !== lastSeenRunId) {
         lastSeenRunId = r.runId;
-        if (r.engine === 'none') {
+        if (r.syncWarning && !r.error) {
+          toast(`整理出 ${r.items || 0} 条通知 · ${r.syncWarning}`, 6000);
+        } else if (r.engine === 'none') {
           toast(r.note || '整理完成，这段时间没有新内容', 3600);
         } else if (r.error) {
           toast(r.error, 5000);
@@ -334,7 +338,7 @@ function afterRun(data) {
           toast(isManualAdd
             ? `整理完成 · ${r.items} 条待办已加入 🎉`
             : `整理完成 · ${r.items} 条通知${r.added ? `（新增 ${r.added}）` : ''} 🎉`);
-          app.tab = isManualAdd ? 'todo' : 'all';
+          app.tab = isManualAdd ? 'todo' : r.scope==='wecom' ? 'wecom' : 'all';
           render();
         } else {
           toast(`整理完成 · 读了 ${r.totalMsgs || 0} 条消息，${r.note || '没有可整理的新通知'}`, 3600);
@@ -400,10 +404,12 @@ function schedulePoll() {
 function notices() { return app.data?.notices || []; }
 
 function isArchived(n) { return n.status === 'skip' || n.status === 'done'; }
+function isWecomNotice(n) { return /^\[企微[·\]]/.test(n.group||'') && !isArchived(n); }
 
 function tabCount(id) {
   const list = notices();
   if (id === 'all') return list.filter((n) => !isArchived(n)).length;
+  if (id === 'wecom') return list.filter(isWecomNotice).length;
   if (id === 'todo') return list.filter((n) => n.status === 'todo').length;
   if (id === 'archive') return list.filter(isArchived).length;
   return list.filter((n) => n.category === id && !isArchived(n)).length;
@@ -473,10 +479,11 @@ function render() {
   $('nextRun').textContent = app.mode === 'fun' ? funNextRunText() : nextRunText();
   refreshBackgroundStatus();
   $('runBtn').disabled = app.mode === 'fun' ? Boolean(app.data.fun?.running) : state.running;
+  $('runBtn').textContent=app.mode==='notice' && app.tab==='wecom'?'整理企微':'立即整理';
 
   const strip = $('setupStrip');
   if (strip) {
-    const needsSetup = !env?.ready || !env?.wechatReady;
+    const needsSetup = !env?.ready || (!env?.wechatReady && !(settings.groups?.length && settings.groups.every(g=>g.wxid.startsWith('wecom:'))));
     const dismissed = sessionStorage.getItem('qs_strip_dismissed') === '1';
     strip.hidden = !needsSetup || dismissed;
     if (!strip.hidden && $('setupStripText')) {
@@ -548,6 +555,7 @@ function updateRunBar(state) {
 function renderTabs() {
   const tabs = [
     { id: 'all', label: '全部', emoji: '' },
+      ...((app.data.settings.groups?.some(g=>g.wxid.startsWith('wecom:')) || tabCount('wecom') || app.tab==='wecom') ? [{id:'wecom',label:'企微',emoji:''}] : []),
     { id: 'todo', label: '待办', emoji: '⏳' },
     ...CATS.map((c) => ({ id: c, label: c, emoji: CAT_META[c].emoji })),
     { id: 'archive', label: '归档', emoji: '🗃️' },
@@ -572,7 +580,7 @@ function visibleNotices() {
       || order(a) - order(b)
       || a.title.localeCompare(b.title, 'zh-CN'));
   }
-  if (app.tab === 'all') {
+  if (app.tab === 'all' || app.tab === 'wecom') {
     list.sort((a, b) => {
       const ra = statusRank[a.status] ?? 1;
       const rb = statusRank[b.status] ?? 1;
@@ -590,6 +598,7 @@ function visibleNotices() {
   }
   return list.filter((n) => {
     if (app.tab === 'all') return !isArchived(n);
+    if (app.tab === 'wecom') return isWecomNotice(n);
     if (app.tab === 'todo') return n.status === 'todo';
     if (app.tab === 'archive') return isArchived(n);
     return n.category === app.tab && !isArchived(n);
@@ -665,7 +674,7 @@ function renderEmpty(state) {
   } else if (!list.length) {
     empty.hidden = false;
     $('emptyTitle').textContent = '还没有整理过';
-    $('emptyText').innerHTML = `已经选好 ${groups.length} 个群，点「立即整理」，<br/>我会把作业、兼职、比赛、活动都捞出来。`;
+    $('emptyText').innerHTML = `已经选好 ${groups.length} 个会话，点「立即整理」，<br/>我会把作业、兼职、比赛、活动都捞出来。`;
     $('emptyAction').textContent = '立即整理';
   } else if (gridEmpty) {
     empty.hidden = false;
@@ -952,13 +961,14 @@ function renderDetail() {
 const settingsSections = {
   appearance: ['外观与显示', 'M3 4h18v13H3z M8 21h8 M12 17v4'],
   ai: ['AI 与整理策略', 'M10 4Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 4Z M19 2v6 M16 5h6'],
-  wechat: ['微信与群聊监听', 'M4 16a8 8 0 1 1 4 3L3 21z M8 11h.1 M12 11h.1 M16 11h.1'],
+  wechat: ['微信会话', 'M4 16a8 8 0 1 1 4 3L3 21z M8 11h.1 M12 11h.1 M16 11h.1'],
+  wecom: ['企业微信', 'M3 21h18M5 21V3h10v18M15 9h4v12M8 7h4M8 11h4M8 15h4'],
   automation: ['定时与后台提醒', 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0 M12 7v5l3 2'],
   phone: ['手机互联与推送', 'M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2Z M11 18h2'],
   system: ['系统与更新', 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0 M12 17V7 M8 11l4-4 4 4'],
 };
 
-const shortSectionNames = { appearance: '外观', ai: 'AI', wechat: '微信', automation: '定时', phone: '手机', system: '系统' };
+const shortSectionNames = { appearance: '外观', ai: 'AI', wechat: '微信', wecom: '企微', automation: '定时', phone: '手机', system: '系统' };
 
 function showSettingsSection(key) {
   const next = Object.hasOwn(settingsSections, key) ? key : 'appearance';
@@ -970,7 +980,12 @@ function showSettingsSection(key) {
     if (active) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   for (const p of $('settingsBody').querySelectorAll('[data-spane]')) p.hidden = p.dataset.spane !== next;
-  if (next === 'wechat') loadGroups();
+  if (next === 'wechat') {
+    app.groupQuery = $('settingsGrpSearch').value = '';
+    $('settingsGrpList').scrollTop = 0;
+    loadGroups();
+  }
+  if (next === 'wecom') app.draft.refreshWecom();
   if (next === 'phone') {
     if (app.draft.phone) app.draft.phone.refresh();
     else app.draft.phone = mountPhoneSettings($('phonePane'), toast);
@@ -986,6 +1001,8 @@ function openSettings(section = 'appearance') {
   closeDetail();
   toggleStrength(false);
   app.settingsGroupMode = app.mode === 'fun' ? 'fun' : 'notice';
+  app.groupQuery = '';
+  app.chatKind = 'group';
   const themeColor = Theme.normalize(s.themeColor);
   app.draft = {
     times: [...(s.times || [])],
@@ -1031,7 +1048,7 @@ function updateSettingsGroupListUi() {
   const d = app.draft;
   if (d) {
     d.updateGroupAction?.();
-    if ($('settingsGrpNoticeTab')) $('settingsGrpNoticeTab').textContent = `通知群 (${d.groups.length})`;
+    if ($('settingsGrpNoticeTab')) $('settingsGrpNoticeTab').textContent = `通知整理 (${d.groups.filter(g=>!g.wxid.startsWith('wecom:')).length})`;
     if ($('settingsGrpFunTab')) $('settingsGrpFunTab').textContent = `娱乐群 (${d.funGroups.length})`;
   }
 }
@@ -1130,16 +1147,18 @@ function renderSettingsGroupListHtml() {
   const d = app.draft;
   if (!d) return '<div class="grp-empty">正在读取微信群列表…</div>';
   const all = app.groupCache || [];
-  if (!all.length) return groupEmptyHtml();
   const isFun = app.settingsGroupMode === 'fun';
+  const chosen = isFun ? d.funGroups : d.groups.filter(g=>!g.wxid.startsWith('wecom:'));
+  if (!all.length && !chosen.length) return groupEmptyHtml();
   return buildGroupListHtml({
     chats: all,
-    chosenList: isFun ? d.funGroups : d.groups,
+    chosenList: chosen,
+    kind: app.chatKind,
     isFun,
     query: app.groupQuery,
     emptyHtml: groupEmptyHtml(),
     checkboxAttr: 'data-sgwxid',
-    maxItems: all.length,
+    maxItems: Infinity,
   });
 }
 
@@ -1246,16 +1265,16 @@ function renderSettings() {
         </div>
       </div>
       <div class="s-block">
-        <div class="s-title">监听群聊</div>
-        <button class="btn ghost" id="chooseAll">全选当前列表</button>
+        <div class="s-title">微信收录范围</div>
         ${renderGroupPickerHtml({
           idPrefix: 'settingsGrp',
           activeMode: app.settingsGroupMode,
-          noticeCount: d.groups.length,
+          noticeCount: d.groups.filter(g=>!g.wxid.startsWith('wecom:')).length,
           funCount: d.funGroups.length,
           query: app.groupQuery,
           listHtml: renderSettingsGroupListHtml(),
         })}
+        <button type="button" class="btn ghost" id="chooseAll">全选当前列表</button>
       </div>
 
       <div class="s-block">
@@ -1264,14 +1283,19 @@ function renderSettings() {
             <input type="date" class="s-input" id="termStart" value="${app.data.settings.termStart || ''}" />
           </label>
       </div>`,
+    wecom: WecomPicker.html,
     automation: `
       <div class="s-block">
         <div class="s-title">自动整理</div>
         <div class="s-desc">到点自动读取群消息并整理通知。可以添加多个时刻。</div>
         <div class="chips" id="timeChips">
           <div id="timeList" class="chips">${d.times.map((t) => `<span class="time-chip">${t}<button type="button" data-del="${t}">×</button></span>`).join('')}</div>
-          <input type="time" id="newTime" value="08:00" />
-          <button type="button" class="btn ghost" id="addTime" style="padding:8px 14px">+ 添加</button>
+          <button type="button" class="btn ghost" id="addTime" aria-controls="timeEditor" style="padding:8px 14px">+ 添加</button>
+          <div class="chips" id="timeEditor" role="group" aria-label="新增整理时间" hidden>
+            <input type="time" id="newTime" aria-label="整理时间" value="08:00" />
+            <button type="button" class="btn primary" id="confirmTime" style="padding:8px 14px">确定</button>
+            <button type="button" class="btn ghost" id="cancelTime" style="padding:8px 14px">取消</button>
+          </div>
         </div>
         <div style="margin-top:12px" class="seg" id="daysSeg">
           <button type="button" data-days="daily" class="${d.days === 'daily' ? 'on' : ''}">每天</button>
@@ -1336,11 +1360,13 @@ function renderRunLog() {
   return runs.slice(0, 5).map((r) => {
     const t = new Date(r.at);
     const strength = EXTRACT_STRENGTHS[r.extractStrength]?.label;
-    const label = ({ auto: '定时', catchup: '补跑', retry: '重试' })[r.trigger || r.type] || '手动';
+    const label = ({ auto: '定时', catchup: '补跑', retry: '重试', source_retry: '补读' })[r.trigger || r.type] || '手动';
     const when = `<span class="trigger-label">${label}</span> ${t.getMonth() + 1}/${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}${strength && r.extractStrength !== 'standard' ? ` · ${strength}` : ''}`;
     if (r.error) return `<div>${when} · 失败：${esc(r.error)}</div>`;
+    const read = r.sourceMessages ? `微信 ${r.sourceMessages.wechat} 条，企微 ${r.sourceMessages.wecom} 条` : `读了 <b>${r.totalMsgs || 0}</b> 条`;
+    if (r.syncWarning) return `<div>${when} · ${read} · 整理出 ${r.items || 0} 条 · ${esc(r.syncWarning)}</div>`;
     if (r.engine === 'none') return `<div>${when} · ${esc(r.note || '没有新消息')}</div>`;
-    return `<div>${when} · 读了 <b>${r.totalMsgs || 0}</b> 条，整理出 <b>${r.items || 0}</b> 条通知${r.added ? `（新增 ${r.added}）` : ''}${r.note ? ` · ${esc(r.note)}` : ''}</div>`;
+    return `<div>${when} · ${read}，整理出 <b>${r.items || 0}</b> 条通知${r.added ? `（新增 ${r.added}）` : ''}${r.note ? ` · ${esc(r.note)}` : ''}</div>`;
   }).join('');
 }
 
@@ -1382,6 +1408,7 @@ window.__qingsongNavigate = async function (payload) {
 
 function bindSettings() {
   const d = app.draft;
+  WecomPicker.bind(d);
   refreshBackgroundStatus();
   for (const input of $('settingsBody').querySelectorAll('.background-settings .switch input')) {
     input.checked = d.background[input.name];
@@ -1436,7 +1463,10 @@ function bindSettings() {
 
   $('settingsTabs').onclick = e => {
     const button = e.target.closest('[data-stab]');
-    if (button) showSettingsSection(button.dataset.stab);
+    if (button) {
+      if (button.dataset.stab !== 'automation') closeTimeEditor(false);
+      showSettingsSection(button.dataset.stab);
+    }
   };
   for (const button of $('appearancePane').querySelectorAll('[data-style]')) {
     button.onclick = () => {
@@ -1450,9 +1480,41 @@ function bindSettings() {
     $('timeList').innerHTML = d.times.map(t => `<span class="time-chip">${t}<button type="button" aria-label="删除 ${t}" data-del="${t}">×</button></span>`).join('');
     $('scheduleSummary').textContent = '保存后将按新计划整理';
   }
+  const timeInput = $('newTime');
+  function closeTimeEditor(restoreFocus = true) {
+    $('timeEditor').hidden = true;
+    $('addTime').hidden = false;
+    if (restoreFocus) $('addTime').focus();
+  }
   $('addTime').onclick = () => {
-    const v = $('newTime').value;
-    if (v && !d.times.includes(v)) { d.times.push(v); d.times.sort(); renderTimes(); }
+    $('addTime').hidden = true;
+    $('timeEditor').hidden = false;
+    timeInput.value = timeInput.defaultValue;
+    timeInput.focus();
+    try { timeInput.showPicker?.(); } catch { /* 仍可在输入框中手动选时 */ }
+  };
+  $('cancelTime').onclick = () => closeTimeEditor();
+  $('confirmTime').onclick = () => {
+    const v = timeInput.value;
+    if (!v || d.times.includes(v)) {
+      toast(v ? '这个时间已经添加过了' : '请选择整理时间');
+      timeInput.focus();
+      return;
+    }
+    d.times.push(v);
+    d.times.sort();
+    renderTimes();
+    closeTimeEditor();
+  };
+  $('timeEditor').onkeydown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeTimeEditor();
+    } else if (e.key === 'Enter' && e.target === timeInput) {
+      e.preventDefault();
+      $('confirmTime').click();
+    }
   };
   $('timeChips').onclick = e => {
     const t = e.target.dataset.del;
@@ -1471,7 +1533,7 @@ function bindSettings() {
     const visible = new Set([...$('settingsGrpList').querySelectorAll('[data-sgwxid]')].map(cb => cb.dataset.sgwxid));
     const selected = new Map(d[key].map(g => [g.wxid, g]));
     const clear = [...visible].every(id => selected.has(id));
-    for (const g of app.groupCache || []) {
+    for (const g of wechatChoices(app.groupCache,d[key])) {
       if (!visible.has(g.wxid)) continue;
       if (clear) selected.delete(g.wxid);
       else selected.set(g.wxid, { wxid: g.wxid, name: g.display });
@@ -1480,12 +1542,26 @@ function bindSettings() {
     updateSettingsGroupListUi();
   };
   function updateGroupAction() {
+    const fun = app.settingsGroupMode === 'fun';
+    updateChatKinds('settingsGrpKind',app.chatKind,app.groupCache || [],d.groups.filter(g=>!g.wxid.startsWith('wecom:')),fun);
+    $('settingsGrpSearch').placeholder = !fun && app.chatKind === 'single' ? '搜索联系人' : '搜索群聊';
     const boxes = [...$('settingsGrpList').querySelectorAll('[data-sgwxid]')];
     $('chooseAll').disabled = !boxes.length;
     $('chooseAll').textContent = boxes.length && boxes.every(box => box.checked) ? '取消全选' : '全选当前列表';
   }
   d.updateGroupAction = updateGroupAction;
   updateGroupAction();
+
+  function changeKind(kind) {
+    app.chatKind = kind;
+    app.groupQuery = $('settingsGrpSearch').value = '';
+    updateSettingsGroupListUi();
+    $('settingsGrpList').scrollTop = 0;
+  }
+  $('settingsGrpKind').onclick = e => {
+    const b = e.target.closest('[data-kind]');
+    if (b) changeKind(b.dataset.kind);
+  };
 
   $('settingsGrpMode')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-gmode]');
@@ -1497,13 +1573,13 @@ function bindSettings() {
     $('settingsGrpHint').textContent = app.settingsGroupMode === 'fun'
       ? '勾选游戏群、吃喝群、闲聊群，AI 会生成像真人群友复盘一样的省流群聊总结。'
       : '勾选班群、学院通知群、作业群等，AI 会自动提取截止时间和待办卡片。';
-    $('settingsGrpList').innerHTML = renderSettingsGroupListHtml();
-    updateGroupAction();
+    changeKind('group');
   });
 
   $('settingsGrpSearch')?.addEventListener('input', (e) => {
     app.groupQuery = e.target.value;
     $('settingsGrpList').innerHTML = renderSettingsGroupListHtml();
+    $('settingsGrpList').scrollTop = 0;
     updateGroupAction();
   });
 
@@ -1515,16 +1591,16 @@ function bindSettings() {
     const cb = e.target;
     if (cb.type !== 'checkbox' || !cb.dataset.sgwxid) return;
     const wxid = cb.dataset.sgwxid;
-    const g = (app.groupCache || []).find((x) => x.wxid === wxid);
-    if (!g) return;
     const key = app.settingsGroupMode === 'fun' ? 'funGroups' : 'groups';
+    const g = wechatChoices(app.groupCache,d[key]).find(x => x.wxid === wxid);
+    if (!g) return;
     if (cb.checked) {
       if (!d[key].some((x) => x.wxid === wxid)) d[key].push({ wxid, name: g.display });
     } else {
       d[key] = d[key].filter((x) => x.wxid !== wxid);
     }
     updateGroupAction();
-    $('settingsGrpNoticeTab').textContent = `通知群 (${d.groups.length})`;
+    $('settingsGrpNoticeTab').textContent = `通知整理 (${d.groups.filter(g=>!g.wxid.startsWith('wecom:')).length})`;
     $('settingsGrpFunTab').textContent = `娱乐群 (${d.funGroups.length})`;
   });
 
@@ -1685,6 +1761,7 @@ function bindSettings() {
       Object.assign(initial, structuredClone(values));
       refreshActions();
       toast('设置已保存');
+      if (app.settingsTab==='wecom') await d.refreshWecom();
       await load({ quiet: true });
     } catch (error) {
       toast(error.message || '保存失败');
@@ -1835,8 +1912,9 @@ $('runBtn').onclick = async () => {
       return;
     }
     if (!(app.data.settings.groups || []).length) { openSettings('groups'); toast('先选几个要整理的群'); return; }
-    const res = await api('/api/run', { method: 'POST' });
-    if (res.ok) { toast(`正在由 ${res.providerName || providerName} 整理…`); load({ quiet: true }); }
+    const onlyWecom = app.tab==='wecom';
+    const res = await api('/api/run', { method: 'POST', body:JSON.stringify(onlyWecom?{scope:'wecom'}:{}) });
+    if (res.ok) { toast(onlyWecom?'正在整理企微会话…':`正在由 ${res.providerName || providerName} 整理…`); load({ quiet: true }); }
     else if (res.needsSetup && typeof openSetupDialog === 'function') openSetupDialog({ reason: res.error });
     else toast(res.error || '开始失败');
   } catch (err) {
@@ -2094,7 +2172,27 @@ async function loadAnnouncements() {
 }
 
 // ── 启动 ──────────────────────────────────────────────────
-load();
+function showWecomNotices() {
+  if (!closeSettings()) return;
+  closeDetail();
+  app.mode='notice';
+  app.tab='wecom';
+  render();
+  scrollTo(0,0);
+}
+function openWecomLink() {
+  if(location.hash==='#wecom-notices' && app.data){
+    showWecomNotices();
+    history.replaceState(null,'',location.pathname+location.search);
+    return;
+  }
+  if (['#wecom','#wechat'].includes(location.hash) && app.data?.settings.onboardingDone) {
+    openSettings(location.hash.slice(1));
+    history.replaceState(null,'',location.pathname+location.search);
+  }
+}
+addEventListener('hashchange',openWecomLink);
+load().then(openWecomLink);
 const noticeEvents = new EventSource('/api/desktop/stream');
 noticeEvents.addEventListener('notices', () => load({ quiet: true }));
 loadAnnouncements();

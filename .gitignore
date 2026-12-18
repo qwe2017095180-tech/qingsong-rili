@@ -31,3 +31,8 @@ sync-wechat.bat
 .DS_Store
 node_modules/
 __pycache__/
+
+# Local OCR build, backups and runtime logs
+lib/WecomReader.exe
+/backups/
+/logs/

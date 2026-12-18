@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { store, DATA_DIR, cryptoId, titlesMatch } from './lib/store.mjs';
+import { isWecom, target, suggestions, wecomFiles } from './lib/wecom.mjs';
+import { separateCards } from './lib/wecom-cards.mjs';
+import { pendingGroups, probeInterval, readReport, readyIds, reconcile, wechatOffline } from './lib/source-retry.mjs';
+const wecom = wecomFiles(DATA_DIR);
 import { listChats, readChat, messagesToText, splitMessageBatch, wechatReady, wechatDiagnostics, syncWechatWindows } from './lib/wechat.mjs';
 import { organizeWithModel, backendStatus, checkBackend, workbuddyCli, isWindowsNodeScript } from './lib/workbuddy-model.mjs';
 import { ModelOutputLengthError } from './lib/model-openai.mjs';
@@ -97,21 +101,24 @@ function dismissedTitles() {
 }
 
 /** 并发读多个来源的消息（SQLCipher 只读，互不干扰） */
-async function readGroupChats(groups, hours, onProgress, { limit = Number(store.settings.limitPerGroup) || 400 } = {}) {
+async function readGroupChats(groups, hours, onProgress, { limit = Number(store.settings.limitPerGroup) || 400, snapshot } = {}) {
   const days = Math.max(1, Math.ceil(hours / 24));
   const sinceMs = Date.now() - hours * 3600 * 1000;
   const results = new Array(groups.length);
+  const we = snapshot || await wecom.liveSnapshot({ groups });
   const queue = groups.map((g, i) => ({ g, i }));
   let done = 0;
   async function worker() {
     while (queue.length) {
       const { g, i } = queue.shift();
       try {
-        const r = await readChat(g.wxid, { days, limit });
+        const r = isWecom(g.wxid) ? we.read(g.wxid, limit) : await readChat(g.wxid, { days, limit });
         const msgs = (r.messages || []).filter(
           (m) => m._ts * 1000 >= sinceMs && !m.is_system && m.content && String(m.content).trim()
         );
-        results[i] = { name: g.name || r.display || g.wxid, messages: msgs };
+        const source=we.byId.get(g.wxid);
+        const label=source?.service ? '[企微·应用] '+target(g.wxid).chat_name : g.name;
+        results[i] = { name: label || r.display || g.wxid, messages: msgs, windowError:source?.windowError };
       } catch (e) {
         results[i] = { name: g.name || g.wxid, messages: [], error: e.message };
       }
@@ -139,11 +146,13 @@ function remoteOrganize({ extractStrength } = {}) {
   return { ok: state.running, started: state.running, message: state.running ? '已开始整理，完成后将自动推送到手机' : state.error };
 }
 
-async function runOrganize({ trigger = 'manual', plan = null, strength } = {}) {
+async function runOrganize({ trigger = 'manual', plan = null, strength, wecomOnly = false, retryIds, snapshot } = {}) {
   if (state.running) return;
   store.reloadAll();
   const settings = store.settings;
-  const groups = settings.groups || [];
+  const groups = retryIds ? pendingGroups(settings.groups, retryIds)
+    : (settings.groups || []).filter(g=>!wecomOnly || isWecom(g.wxid));
+  if (retryIds && !groups.length) return;
   if (!groups.length) {
     state.error = '还没有选择要整理的群，先去「设置」里勾选。';
     return;
@@ -155,43 +164,70 @@ async function runOrganize({ trigger = 'manual', plan = null, strength } = {}) {
   }
   state.running = true;
   publishStatus();
-  state.phase = '准备读取微信消息…';
+  state.phase = '准备读取会话消息…';
   state.error = null;
   const runId = cryptoId();
   const startedAt = Date.now();
   const extractStrength = strength ? normalizeExtractStrength(strength) : settings.extractStrength;
   const profile = getExtractStrengthProfile(extractStrength);
   const run = { runId, trigger, extractStrength, groups: groups.length };
+  if(wecomOnly) run.scope='wecom';
   state.startedAt = startedAt;
+  let stale = false;
+  let missed = [];
+  let completed = false;
 
   try {
-    if (process.platform === 'win32') {
+    if (process.platform === 'win32' && groups.some(g=>!isWecom(g.wxid))) {
       state.phase = '正在同步本地微信数据库…';
-      await syncWechatWindows({ coreOnly: true });
+      try {
+        const sync = await syncWechatWindows({ coreOnly: true });
+        if (sync.ok === false) throw Error('微信同步失败，请检查本机微信配置');
+        if (sync.skipped) {
+          run.syncWarning = '微信未配置增量同步，仅读取本机已有记录';
+        } else if (await wechatOffline()) {
+          stale = true;
+          run.syncWarning = '微信未运行，仅整理本机已有记录';
+        }
+      } catch (e) {
+        stale = true;
+        missed = groups.filter(g => !isWecom(g.wxid)).map(g => g.wxid);
+        if (!groups.some(g=>isWecom(g.wxid))) throw e;
+        run.syncWarning = '微信同步失败，仅尝试读取已有记录';
+      }
     }
     const hours = Number(settings.lookbackHours) || 24;
     const limit = Math.max(Number(settings.limitPerGroup) || 400, profile.minLimitPerGroup);
-    state.phase = `读取微信消息… (0/${groups.length})`;
+    state.phase = `读取会话消息… (0/${groups.length})`;
     const chats = await readGroupChats(groups, hours, (d, n) => {
-      state.phase = `读取微信消息… (${d}/${n})`;
-    }, { limit });
+      state.phase = `读取会话消息… (${d}/${n})`;
+    }, { limit, snapshot });
+    const report = readReport(groups, chats, stale);
+    missed = report.missed;
+    run.sourceMessages = report.counts;
+    run.pendingCount = missed.length;
     const totalMsgs = chats.reduce((s, c) => s + c.messages.length, 0);
     const failedGroups = chats.filter((c) => c.error).length;
+    const skipped = chats.filter((c,i)=>(c.error || c.windowError) && isWecom(groups[i].wxid)).length;
+    if (!stale && missed.length > skipped) run.syncWarning = (missed.length - skipped) + ' 个微信会话未读取';
+    if(skipped) run.syncWarning = [run.syncWarning, skipped+' 个企微窗口未读取，请到企业微信设置查看'].filter(Boolean).join(' · ');
     if (failedGroups === chats.length) throw new Error(chats[0].error);
 
     if (!totalMsgs) {
       finishRun({ ...run, totalMsgs: 0, items: 0, added: 0, updated: 0, engine: 'none', note: '这段时间没有新消息', failedGroups });
-      recordSuccess(trigger, plan);
+      completed = true;
+      if(!wecomOnly && !retryIds) recordSuccess(trigger, plan);
       notifyPhone(trigger);
       return;
     }
 
-    const packed = messagesToText(chats, { extractStrength });
+    const {cards,remaining}=separateCards(chats);
+    const packed = messagesToText(remaining, { extractStrength });
     const batches = packed.batches.map((chatText) => ({ chatText, splitsLeft: 2 }));
     const dismissed = dismissedTitles();
-    const existingTitles = store.notices.map((n) => n.title);
+    const existingTitles = [...store.notices,...cards].map((n) => n.title);
     const now = new Date();
-    const items = [];
+    const items = [...cards];
     for (let i = 0; i < batches.length; ) {
       const { chatText, splitsLeft } = batches[i];
       state.phase = `正在由 ${b.providerName} 整理（${profile.label}）…${batches.length > 1 ? ` (${i + 1}/${batches.length} 批)` : ''}`;
@@ -233,12 +269,14 @@ async function runOrganize({ trigger = 'manual', plan = null, strength } = {}) {
     ].filter(Boolean).join(' · ');
     finishRun({
       ...run, totalMsgs, items: fresh.length, added, updated,
-      engine: b.provider,
+      engine: cards.length && !batches.length ? 'wecom-local' : b.provider,
+      wecomAdded: addedNotices.filter(n=>n.group?.startsWith('[企微')).length,
       note: note || null,
       batches: batches.length, failedGroups,
       durationMs: Date.now() - startedAt,
     });
-    recordSuccess(trigger, plan);
+    completed = true;
+    if(!wecomOnly && !retryIds) recordSuccess(trigger, plan);
     notifyPhone(trigger, addedNotices);
     if (shouldNotifyNew(store.settings, trigger, desktopStatus())) {
       queueNotification(buildNewNoticesNotification({ addedNotices, trigger }));
@@ -250,6 +288,14 @@ async function runOrganize({ trigger = 'manual', plan = null, strength } = {}) {
   } finally {
     state.running = false;
     scheduleTick(0);
+    const next = reconcile(store.settings.groups, persisted.pendingSources, groups, missed, completed);
+    if (next.length || persisted.pendingSources?.length) {
+      persisted.pendingSources = next;
+      persisted.nextSourceCheck = next.length ? Date.now() + probeInterval : null;
+      persisted.sourceAttempts = Object.fromEntries(next.map(id => [id, retryIds
+        ? (persisted.sourceAttempts?.[id] || 0) + Number(retryIds.includes(id)) : 0]));
+      store.saveScheduler();
+    }
   }
 }
 
@@ -400,7 +446,10 @@ function decision(nowMs = Date.now()) {
 function schedulerStatus(result = decision()) {
   const { enabled, status, nextRunAt, nextSlot, pendingRetry, inGraceUntil } = result;
   const { lastTrigger, lastSuccessAt, lastScheduledError, lastScheduledErrorAt } = persisted;
-  return { enabled, status, nextRunAt, nextSlot, pendingRetry, inGraceUntil, lastTrigger, lastSuccessAt, lastScheduledError, lastScheduledErrorAt };
+  const pending = pendingGroups(store.settings.groups, persisted.pendingSources);
+  const wecom = pending.filter(g=>isWecom(g.wxid)).length;
+  const waiting = { wecom, wechat: pending.length - wecom };
+  return { enabled, status, nextRunAt, nextSlot, pendingRetry, inGraceUntil, lastTrigger, lastSuccessAt, lastScheduledError, lastScheduledErrorAt, waiting };
 }
 
 function publishStatus(result) {
@@ -465,6 +514,28 @@ async function runDigest(plan) {
   }
 }
 
+let probing = false;
+async function recoverSources(nowMs, result) {
+  if (probing || state.running || !result.enabled || result.status !== 'waiting' || result.pendingRetry ||
+      !persisted.pendingSources?.length ||
+      nowMs < persisted.nextSourceCheck || nowMs < Math.max(startupAt, wakeAt) + 10_000) return;
+  probing = true;
+  try {
+    const selected = pendingGroups(store.settings.groups, persisted.pendingSources);
+    persisted.pendingSources = selected.map(g=>g.wxid);
+    const pending = selected.filter(g => !(persisted.sourceAttempts?.[g.wxid] >= 3));
+    persisted.nextSourceCheck = nowMs + probeInterval;
+    store.saveScheduler();
+    if (!pending.length) return;
+    const snapshot = await wecom.liveSnapshot({groups:pending});
+    const offline = pending.some(g=>!isWecom(g.wxid)) && await wechatOffline();
+    const ids = readyIds(pending, snapshot, offline).filter(id=>persisted.pendingSources.includes(id));
+    store.reloadSettings();
+    if (!ids.length || state.running || decision().status !== 'waiting') return;
+    await runOrganize({trigger:'source_retry', retryIds:ids, snapshot});
+  } finally { probing = false; }
+}
+
 function tick() {
   const nowMs = Date.now();
   if (nowMs - lastTickWallMs > 90_000) { wakeAt = nowMs; reconnectAndPoll(); }
@@ -485,6 +556,7 @@ function tick() {
     const delay = Math.min(30000, ...[result.nextWakeAt, phone.nextWakeAt].filter(at => at > nowMs).map(at => at - nowMs));
     scheduleTick(delay);
     if (result.plan) runOrganize({ trigger: result.plan.trigger, plan: result.plan }).catch(console.error);
+    else recoverSources(nowMs, result).catch(console.error);
   } catch (error) {
     console.error('[调度]', error.message);
     scheduleTick(30_000);
@@ -540,7 +612,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // Settings can configure a login item. Accept browser requests to these APIs only from this origin.
-    if (p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/notice/update' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
+    if (p === '/api/run' || p.startsWith('/api/wecom/') || p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/notice/update' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
       const hosts = ['127.0.0.1', 'localhost'].map(host => host + ':' + req.socket.localPort);
       if (!hosts.includes(req.headers.host) || (req.headers.origin && !hosts.includes(req.headers.origin.replace(/^http:\/\//, '')))
         || (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json') && req.headers.origin)) {
@@ -674,10 +746,33 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (p === '/api/wecom/list' && req.method === 'POST') {
+      let chats=[], hint='';
+      try { chats=await suggestions(); }
+      catch { hint='未能读取本机企微名称索引，可手动添加。'; }
+      store.reloadSettings();
+      const s=store.settings;
+      const {byId}=await wecom.liveSnapshot(s);
+      const status=[...byId].map(([wxid,item])=>({wxid,error:item.windowError,service:item.service,minimized:item.minimized,
+        count:item.messages.filter(m=>m._ts*1000>=Date.now()-s.lookbackHours*3600000).length}));
+      return send(res,200,{ok:true,chats,hint,checkedAt:Date.now(),status});
+    }
+    if (p === '/api/wecom/paste' && req.method === 'POST') {
+      const {wxid,text}=await readBody(req);
+      store.reloadSettings();
+      try { return send(res,200,{ok:true,added:wecom.paste(store.settings,wxid,text)}); }
+      catch(e) { return send(res,400,{ok:false,error:e.message}); }
+    }
     if (p === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req);
       store.reloadSettings();
       const s = store.settings;
+      if(Array.isArray(body.groups)) {
+        for(const g of body.groups) if(isWecom(g?.wxid)) {
+          const t=target(g.wxid);
+          g.name='[企微·'+(t.chat_type==='group'?'会话':'联系人')+'] '+t.chat_name;
+        }
+      }
       if (Object.hasOwn(body, 'cardStyle')) {
         if (!['white', 'category'].includes(body.cardStyle)) return send(res, 400, { ok: false, error: '无效的卡片配色' });
         s.cardStyle = body.cardStyle;
@@ -751,6 +846,8 @@ const server = http.createServer(async (req, res) => {
       const seeded = seedElapsedSlotsForAddedTimes({ prevTimes: prev.times, prevDays: prev.days, nextTimes: s.times,
         nextDays: s.days, nowMs, existingSlots: s.lastRunSlots });
       s.lastRunSlots = seeded;
+      if (body.groups || body.lookbackHours) wecom.syncSettings(s);
+      if (body.groups) persisted.pendingSources = pendingGroups(s.groups, persisted.pendingSources).map(g=>g.wxid);
       store.saveSettings();
       if (persisted.pendingRetry && ['groups', 'aiProvider', 'organizeBackend', 'apiKey', 'apiModel', 'apiBaseUrl', 'providerProfiles']
         .some(k => JSON.stringify(s[k]) !== JSON.stringify(prev[k]))) {
@@ -972,14 +1069,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/run' && req.method === 'POST') {
+      const wecomOnly = (await readBody(req))?.scope==='wecom';
       store.reloadSettings();
+      if(wecomOnly && !store.settings.groups?.some(g=>isWecom(g.wxid))) return send(res,400,{ok:false,error:'请先在设置中勾选企微会话'});
       if (state.running) return send(res, 409, { ok: false, error: '正在整理中，请稍候' });
       const b = backendStatus(store.settings);
       if (!b.ready) {
         return send(res, 400, { ok: false, needsSetup: true, error: `请先配置 ${b.providerName} 的 API Key 或选择账号登录` });
       }
       state.error = null;
-      runOrganize({ trigger: 'manual' });     // 后台跑，前端轮询状态
+      runOrganize({ trigger: 'manual', wecomOnly });     // 后台跑，前端轮询状态
       return send(res, 200, { ok: true, providerName: b.providerName });
     }
 
@@ -1179,7 +1278,7 @@ const server = http.createServer(async (req, res) => {
 
 function listen(port, attempt = 0) {
   server.once('error', (err) => {
-    if (err.code === 'EADDRINUSE' && attempt < 20) {
+    if (err.code === 'EADDRINUSE' && process.env.QS_SCHEDULE_SERVICE !== '1' && attempt < 20) {
       listen(port + 1, attempt + 1);
     } else {
       console.error('启动失败:', err.message);

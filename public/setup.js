@@ -621,12 +621,13 @@ function wizardGroupListHtml() {
   const isFun = setupState.groupMode === 'fun';
   return buildGroupListHtml({
     chats: app.groupCache || [],
-    chosenList: isFun ? setupState.draftFunGroups : setupState.draftGroups,
+    chosenList: isFun ? setupState.draftFunGroups : setupState.draftGroups.filter(g=>!g.wxid.startsWith('wecom:')),
+    kind: setupState.chatKind || 'group',
     isFun,
     query: setupState.groupQuery,
     emptyHtml: '<div class="grp-empty">暂未读取到微信群，可点击右上角「🔄 刷新群聊」或返回第 1 步检测微信环境。</div>',
     checkboxAttr: 'data-wzxid',
-    maxItems: 120,
+    maxItems: Infinity,
   });
 }
 
@@ -636,13 +637,31 @@ function renderWizardGroupPicker() {
   wrap.innerHTML = renderGroupPickerHtml({
     idPrefix: 'wizardGrp',
     activeMode: setupState.groupMode,
-    noticeCount: setupState.draftGroups.length,
+    noticeCount: setupState.draftGroups.filter(g=>!g.wxid.startsWith('wecom:')).length,
     funCount: setupState.draftFunGroups.length,
     query: setupState.groupQuery,
     listHtml: app.groupCache ? wizardGroupListHtml() : '<div class="grp-empty">正在读取微信群列表…</div>',
     listClass: 'grp-list wizard-grp-list',
   });
 
+  function updateTypes() {
+    const fun = setupState.groupMode === 'fun';
+    updateChatKinds('wizardGrpKind',setupState.chatKind || 'group',app.groupCache || [],
+      setupState.draftGroups.filter(g=>!g.wxid.startsWith('wecom:')),fun);
+    $('wizardGrpSearch').placeholder = !fun && setupState.chatKind==='single' ? '搜索联系人' : '搜索群聊';
+  }
+  function switchType(kind) {
+    setupState.chatKind=kind;
+    setupState.groupQuery=$('wizardGrpSearch').value='';
+    $('wizardGrpList').innerHTML=wizardGroupListHtml();
+    $('wizardGrpList').scrollTop=0;
+    updateTypes();
+  }
+  updateTypes();
+  $('wizardGrpKind').onclick=e=>{
+    const b=e.target.closest('[data-kind]');
+    if(b) switchType(b.dataset.kind);
+  };
   $('wizardGrpMode')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-gmode]');
     if (!btn) return;
@@ -653,7 +672,7 @@ function renderWizardGroupPicker() {
     $('wizardGrpHint').textContent = setupState.groupMode === 'fun'
       ? '勾选游戏群、吃喝群、闲聊群，AI 会生成像真人群友复盘一样的省流群聊总结。'
       : '勾选班群、学院通知群、作业群等，AI 会自动提取截止时间和待办卡片。';
-    $('wizardGrpList').innerHTML = wizardGroupListHtml();
+    switchType('group');
   });
 
   $('wizardGrpSearch')?.addEventListener('input', (e) => {
@@ -704,9 +723,9 @@ function renderWizardGroupPicker() {
     const cb = e.target;
     if (cb.type !== 'checkbox' || !cb.dataset.wzxid) return;
     const wxid = cb.dataset.wzxid;
-    const g = (app.groupCache || []).find((x) => x.wxid === wxid);
-    if (!g) return;
     const key = setupState.groupMode === 'fun' ? 'draftFunGroups' : 'draftGroups';
+    const g = wechatChoices(app.groupCache,setupState[key]).find(x=>x.wxid===wxid);
+    if (!g) return;
     if (cb.checked) {
       if (!setupState[key].some((x) => x.wxid === wxid)) {
         setupState[key].push({ wxid, name: g.display });
@@ -714,7 +733,8 @@ function renderWizardGroupPicker() {
     } else {
       setupState[key] = setupState[key].filter((x) => x.wxid !== wxid);
     }
-    $('wizardGrpNoticeTab').textContent = `📚 通知群 (${setupState.draftGroups.length})`;
+    updateTypes();
+    $('wizardGrpNoticeTab').textContent = `通知整理 (${setupState.draftGroups.filter(g=>!g.wxid.startsWith('wecom:')).length})`;
     $('wizardGrpFunTab').textContent = `🎮 娱乐群 (${setupState.draftFunGroups.length})`;
     renderGroupDiagnostics();
     updateStepBadges();

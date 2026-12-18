@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 轻松日程 · MCP 服务器：让 WorkBuddy 等 MCP 客户端直接调用整理能力
 // 传输：stdio，每行一个 JSON-RPC 消息
-import { store } from './lib/store.mjs';
+import { store, DATA_DIR } from './lib/store.mjs';
+import { isWecom, wecomFiles } from './lib/wecom.mjs';
 import { readChat, messagesToText, wechatReady } from './lib/wechat.mjs';
 
 const TOOLS = [
@@ -67,11 +68,12 @@ function textResult(text) {
 }
 
 async function getPending(args = {}) {
-  if (!wechatReady()) throw new Error('微信读取环境不可用');
   store.reloadSettings();                 // 设置可能被界面或 WorkBuddy 改过，每次重新读
   const s = store.settings;
   const hours = Number(args.hours) || Number(s.lookbackHours) || 24;
   const groups = s.groups || [];
+  if (!groups.some(g=>isWecom(g.wxid)) && !wechatReady()) throw new Error('微信读取环境不可用');
+  const we=await wecomFiles(DATA_DIR).liveSnapshot(s);
   if (!groups.length) throw new Error('应用里还没有选择要整理的群');
   const sinceMs = Date.now() - hours * 3600 * 1000;
   const days = Math.max(1, Math.ceil(hours / 24));
@@ -79,7 +81,7 @@ async function getPending(args = {}) {
   const failed = [];
   for (const g of groups) {
     try {
-      const r = await readChat(g.wxid, { days, limit: 400 });
+      const r = isWecom(g.wxid) ? we.read(g.wxid,400) : await readChat(g.wxid, { days, limit: 400 });
       const msgs = (r.messages || []).filter(
         (m) => m._ts * 1000 >= sinceMs && !m.is_system && m.content && String(m.content).trim()
       );

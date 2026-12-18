@@ -146,38 +146,71 @@ const ModalQueue = (() => {
   };
 })();
 
-/** 生成群聊列表 HTML（供「设置 → 微信与群聊监听」与「向导第 3 步」复用） */
+function chatKindTabs(id, groupLabel = '群聊') {
+  return `<div class="chat-kinds" id="${id}" role="group" aria-label="会话类型">
+    <button type="button" data-kind="group" aria-pressed="true">${groupLabel} <span></span></button>
+    <button type="button" data-kind="single" aria-pressed="false">联系人 <span></span></button>
+  </div>`;
+}
+
+function updateChatKinds(id, kind, list, chosenList, isFun = false) {
+  const tabs = $(id);
+  if (!tabs) return;
+  tabs.hidden = isFun;
+  const groups = new Set(list.filter(g=>g.isGroup).map(g=>g.wxid));
+  const groupCount = chosenList.filter(g=>groups.has(g.wxid) || g.wxid.endsWith('@chatroom') || g.wxid.startsWith('wecom:group:')).length;
+  for (const b of tabs.querySelectorAll('[data-kind]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.kind === kind));
+    b.querySelector('span').textContent = '已选 ' + (b.dataset.kind === 'group' ? groupCount : chosenList.length - groupCount);
+  }
+}
+
+function pinnedChats(list, chosen) {
+  return [...list.filter(g=>chosen.has(g.wxid)), ...list.filter(g=>!chosen.has(g.wxid))];
+}
+
+function wechatChoices(chats, chosenList) {
+  const all = new Map((chats || []).map(g=>[g.wxid,g]));
+  for (const g of chosenList) {
+    if (g.wxid.startsWith('wecom:') || all.has(g.wxid)) continue;
+    all.set(g.wxid, {wxid:g.wxid,display:g.name || g.wxid,isGroup:g.wxid.endsWith('@chatroom'),missing:true});
+  }
+  return [...all.values()];
+}
+
 function buildGroupListHtml({
   chats,
   chosenList,
+  kind = 'group',
   isFun = false,
   query = '',
   emptyHtml = '',
   checkboxAttr = 'data-wxid',
   maxItems = 160,
 }) {
-  const list = Array.isArray(chats) ? chats : [];
+  const list = wechatChoices(chats, chosenList || []);
   const chosen = new Map((chosenList || []).map((g) => [g.wxid, g]));
   const visible = list.filter((g) =>
-    isFun ? (g.isGroup || chosen.has(g.wxid)) : (g.isGroup || g.isFriend || chosen.has(g.wxid))
+    isFun ? (g.isGroup || chosen.has(g.wxid)) : (kind === 'group' ? g.isGroup : !g.isGroup && (g.isFriend || chosen.has(g.wxid)))
   );
   if (!visible.length) {
-    return emptyHtml || '<div class="grp-empty">暂未读取到微信群</div>';
+    return !list.length && emptyHtml || '<div class="grp-empty">暂无可选' + (kind === 'single' && !isFun ? '联系人' : '群聊') + '</div>';
   }
   const q = String(query || '').trim().toLowerCase();
   const filtered = visible.filter((g) =>
-    !q || String(g.display || '').toLowerCase().includes(q) || (g.isGroup ? '群聊' : '好友').includes(q)
+    !q || String(g.display || '').toLowerCase().includes(q)
   );
   if (!filtered.length) {
-    return '<div class="grp-empty">没有匹配的群聊</div>';
+    return '<div class="grp-empty">没有匹配的会话</div>';
   }
-  const slice = q ? filtered : filtered.slice(0, maxItems);
+  const sorted = pinnedChats(filtered, chosen);
+  const slice = q ? sorted : sorted.slice(0, Math.max(maxItems,chosen.size));
   return slice.map((g) => `
     <label class="grp-row">
       <input type="checkbox" ${checkboxAttr}="${esc(g.wxid)}" ${chosen.has(g.wxid) ? 'checked' : ''} />
       <span class="grp-name">${esc(g.display)}</span>
-      <span class="grp-time">${relTime(g.ts)}</span>
-      <span class="tag">${g.isGroup ? '群聊' : (g.isFriend ? '好友' : '其他')}</span>
+      <span class="grp-time">${g.missing ? '不在最近会话中' : relTime(g.ts)}</span>
+      <span class="tag">${g.isGroup ? '群聊' : '联系人'}</span>
     </label>
   `).join('');
 }
@@ -199,13 +232,14 @@ function renderGroupPickerHtml({
   return `
     <div class="picker-toolbar">
       <div class="seg" id="${idPrefix}Mode">
-        <button type="button" class="${!isFun ? 'on' : ''}" data-gmode="notice" id="${idPrefix}NoticeTab">通知群 (${noticeCount})</button>
+        <button type="button" class="${!isFun ? 'on' : ''}" data-gmode="notice" id="${idPrefix}NoticeTab">通知整理 (${noticeCount})</button>
         <button type="button" class="${isFun ? 'on' : ''}" data-gmode="fun" id="${idPrefix}FunTab">娱乐群 (${funCount})</button>
       </div>
       <button type="button" class="btn ghost mirror-chip picker-refresh" id="${idPrefix}Refresh" title="重新从本地微信拉取最新群聊列表">刷新群聊</button>
     </div>
     <div class="s-desc picker-hint" id="${idPrefix}Hint">${hint}</div>
-    <input class="s-input grp-search" id="${idPrefix}Search" placeholder="搜索群名或好友…" value="${esc(query)}" />
+    ${chatKindTabs(idPrefix+'Kind')}
+    <input class="s-input grp-search" id="${idPrefix}Search" placeholder="搜索群聊" value="${esc(query)}" />
     <div class="${listClass}" id="${idPrefix}List">${listHtml}</div>
   `;
 }
