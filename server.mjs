@@ -18,7 +18,8 @@ import { ModelOutputLengthError } from './lib/model-openai.mjs';
 import { summarizeFunWithModel } from './lib/fun-summary.mjs';
 import { activeProviderId, getProvider, isValidProviderId } from './lib/providers.mjs';
 import { pending, recent, complete } from './lib/queue.mjs';
-import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices, applyNoticeUpdate } from './lib/bridge.mjs';
+import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices, applyNoticeUpdate, applyNoticeDelete, applyStatus } from './lib/bridge.mjs';
+import { createMcpHandler, buildMcpInfo } from './lib/mcp-core.mjs';
 import { createUpdater, normalizeMirrorPrefix } from './lib/update.mjs';
 import { detectLocalAgents, cleanLaunchEnv, launchLocalAgent } from './lib/agents.mjs';
 import { getExtractStrengthProfile, normalizeExtractStrength } from './lib/extract-strength.mjs';
@@ -45,19 +46,22 @@ const state = {
 };
 
 const PORT_START = Number(process.env.PORT) || 7788;
-
+const UPDATE_ROOT = process.env.QS_UPDATE_ROOT ? path.resolve(process.env.QS_UPDATE_ROOT) : __dirname;
 
 function readVersion() {
   try {
-    return JSON.parse(fs.readFileSync(path.join(__dirname, 'version.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(UPDATE_ROOT, 'version.json'), 'utf8'));
   } catch {
     return { version: '0.0.0', repo: '' };
   }
 }
 
 const runningVersion = readVersion().version;
-const updater = createUpdater(__dirname, runningVersion, fetch, {
+const updater = createUpdater(UPDATE_ROOT, runningVersion, fetch, {
+  dataDir: DATA_DIR,
   getMirror: () => store.settings.updateMirror || 'https://gh-proxy.com/',
+  ...(process.env.QS_UPDATE_NO_FALLBACK === '1' ? { fallbackMirrors: [] } : {}),
+  onStatusChange: (st) => broadcastUpdateStatus(st),
 });
 
 /** 跨平台打开浏览器：macOS 用 open，Windows 用 start，Linux 用 xdg-open */
@@ -144,6 +148,19 @@ function remoteOrganize({ extractStrength } = {}) {
   if (state.running) return { ok: false, started: false, message: '正在整理中' };
   void runOrganize({ trigger: 'remote', strength: extractStrength });
   return { ok: state.running, started: state.running, message: state.running ? '已开始整理，完成后将自动推送到手机' : state.error };
+}
+
+function triggerOrganizeFromMcp({ extractStrength } = {}) {
+  store.reloadSettings();
+  if (state.running) return { ok: false, running: true, error: '当前正在整理中，请稍候再试' };
+  const groups = store.settings.groups || [];
+  if (!groups.length) return { ok: false, error: '还没有选择要整理的群，先去「设置」里勾选。' };
+  const b = backendStatus(store.settings);
+  if (!b.ready) return { ok: false, error: `还没有配置整理渠道（当前为 ${b.providerName}），请先填入 API Key 或完成账号登录。` };
+  const strength = extractStrength ? normalizeExtractStrength(extractStrength) : store.settings.extractStrength;
+  state.error = null;
+  void runOrganize({ trigger: 'mcp', strength });
+  return { ok: true, started: true, extractStrength: strength, providerName: b.providerName, groups: groups.length };
 }
 
 async function runOrganize({ trigger = 'manual', plan = null, strength, wecomOnly = false, retryIds, snapshot } = {}) {
@@ -263,6 +280,7 @@ async function runOrganize({ trigger = 'manual', plan = null, strength, wecomOnl
     const { added, updated, addedNotices = [] } = fresh.length
       ? store.upsertNotices(fresh, { runId, titleSimThreshold })
       : { added: 0, updated: 0 };
+    if (fresh.length) broadcast('notices', {});
     const note = [
       fresh.length ? '' : '这段时间没有可整理的新通知',
       packed.overBudget ? `${packed.overBudget} 条消息超出本档输入预算` : '',
@@ -456,6 +474,52 @@ function publishStatus(result) {
   if (streams.size) broadcast('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus(result) });
 }
 
+function buildUpdateStatus(st = updater.status()) {
+  return {
+    ...st,
+    restartSupported: desktopStatus().connected,
+    autoBackgroundUpdate: store.settings.autoBackgroundUpdate !== false,
+  };
+}
+
+function broadcastUpdateStatus(st = updater.status()) {
+  if (streams.size) broadcast('update', buildUpdateStatus(st));
+}
+
+const AUTO_UPDATE_INITIAL_DELAY_MS = 15_000;
+const AUTO_UPDATE_INTERVAL_MS = 6 * 3600 * 1000;
+let autoUpdateTimer = null;
+let autoUpdateInterval = null;
+
+async function runBackgroundUpdateCheck() {
+  try {
+    store.reloadSettings();
+    if (store.settings.autoBackgroundUpdate === false) return;
+    const currentStatus = updater.status();
+    if (['checking', 'downloading', 'installing', 'installed'].includes(currentStatus.state)) return;
+    const info = await updater.check();
+    if (!info.hasUpdate || !info.canInstall || !info.tag) return;
+    const latestStatus = updater.status();
+    if (latestStatus.state === 'ready' && latestStatus.tag === info.tag) return;
+    await updater.prepare(info.tag, { silent: true });
+    broadcastUpdateStatus();
+  } catch {
+    // 后台静默检查与预下载遇到网络或校验错误时吞掉异常，不弹窗打扰用户
+  }
+}
+
+function startAutoUpdateLoop() {
+  if (process.env.QS_DISABLE_AUTO_UPDATE === '1') return;
+  autoUpdateTimer = setTimeout(() => {
+    void runBackgroundUpdateCheck();
+    autoUpdateInterval = setInterval(() => {
+      void runBackgroundUpdateCheck();
+    }, AUTO_UPDATE_INTERVAL_MS);
+    autoUpdateInterval.unref?.();
+  }, AUTO_UPDATE_INITIAL_DELAY_MS);
+  autoUpdateTimer.unref?.();
+}
+
 function saveCoverage(keys, nowMs) {
   persisted.coveredSlots = recentSlots([...store.settings.lastRunSlots, ...persisted.coveredSlots, ...keys], nowMs);
   store.saveScheduler();
@@ -588,6 +652,49 @@ async function readBody(req) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
+async function readJsonStrict(req, limit = 1024 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > limit) throw Object.assign(new Error('请求体过大'), { status: 413 });
+    chunks.push(c);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) throw Object.assign(new Error('请求体为空'), { status: 400, parseError: true });
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Parse error'), { status: 400, parseError: true });
+  }
+}
+
+function isTrustedLocalRequest(req) {
+  const port = req.socket.localPort;
+  const hosts = ['127.0.0.1', 'localhost'].flatMap(host => port === 80 ? [host, `${host}:80`] : [`${host}:${port}`]);
+  if (!hosts.includes(req.headers.host)) return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    const trustedOrigins = hosts.map(host => 'http://' + host);
+    if (!trustedOrigins.includes(origin)) return false;
+    if (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json')) return false;
+  }
+  return true;
+}
+
+const mcpHandler = createMcpHandler({
+  mode: 'online',
+  dataDir: DATA_DIR,
+  onNoticesUpdated: () => broadcast('notices', {}),
+  pushToPhone: async ({ title, body = '', noticeId = null } = {}) => pushSnapshotToPhone({
+    push: { kind: 'custom', trigger: 'mcp', title, body, noticeId },
+    immediate: true,
+  }),
+  sendDigest,
+  triggerOrganize: triggerOrganizeFromMcp,
+  getRelayStatus: () => relayStatus(),
+});
+
 function sendWechatReadError(res, error, { setup = false } = {}) {
   if (error.needsFullDiskAccess || error.code === 'MACOS_FDA_REQUIRED') {
     return send(res, 400, {
@@ -612,17 +719,78 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // Settings can configure a login item. Accept browser requests to these APIs only from this origin.
-    if (p === '/api/run' || p.startsWith('/api/wecom/') || p.startsWith('/api/bridge/') || p === '/api/state' || p === '/api/notice/update' || p === '/api/setup/diagnostics' || p === '/api/settings' || p.startsWith('/api/desktop/') || p.startsWith('/api/notifications/') || p === '/api/scheduler/wake') {
-      const hosts = ['127.0.0.1', 'localhost'].map(host => host + ':' + req.socket.localPort);
-      if (!hosts.includes(req.headers.host) || (req.headers.origin && !hosts.includes(req.headers.origin.replace(/^http:\/\//, '')))
-        || (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json') && req.headers.origin)) {
+    if (
+      p === '/mcp'
+      || p === '/api/mcp/info'
+      || p === '/api/runtime'
+      || p === '/api/run'
+      || p.startsWith('/api/wecom/')
+      || p.startsWith('/api/bridge/')
+      || p === '/api/state'
+      || p === '/api/agenda'
+      || p === '/api/notice'
+      || p.startsWith('/api/notice/')
+      || p === '/api/archive/clear'
+      || p === '/api/manual/add'
+      || p === '/api/setup/diagnostics'
+      || p === '/api/settings'
+      || p.startsWith('/api/desktop/')
+      || p.startsWith('/api/notifications/')
+      || p.startsWith('/api/update/')
+      || p === '/api/scheduler/wake'
+    ) {
+      if (!isTrustedLocalRequest(req)) {
         return send(res, 403, { ok: false, error: '请从轻松日程中操作' });
       }
+    }
+    if (p === '/mcp') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
+      }
+      let payload;
+      try {
+        payload = await readJsonStrict(req);
+      } catch (err) {
+        if (err.status === 413) return send(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: err.message } });
+        return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      }
+      const rpcResponse = await mcpHandler.handlePayload(payload);
+      if (rpcResponse === null || rpcResponse === undefined) {
+        res.writeHead(202, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      return send(res, 200, rpcResponse);
+    }
+    if (p === '/api/mcp/info' && req.method === 'GET') {
+      return send(res, 200, buildMcpInfo({ rootDir: __dirname, dataDir: DATA_DIR, port: req.socket.localPort }));
+    }
+    if (p === '/api/runtime' && req.method === 'GET') {
+      store.reloadSettings();
+      return send(res, 200, {
+        ok: true,
+        app: 'qingsong-rili',
+        version: runningVersion,
+        dataDir: DATA_DIR,
+        port: req.socket.localPort,
+        bridge: {
+          enabled: Boolean(store.settings.bridgeEnabled),
+          relayEnabled: Boolean(store.settings.bridgeRelayEnabled),
+          relayStatus: relayStatus(),
+        },
+      });
     }
     if (p === '/api/desktop/stream' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       streams.add(res);
-      res.write(frame('hello', { ok: true }) + frame('prefs', prefs()) + frame('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus() }));
+      res.write(
+        frame('hello', { ok: true })
+        + frame('prefs', prefs())
+        + frame('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus() })
+        + frame('update', buildUpdateStatus()),
+      );
       const heartbeat = setInterval(() => {
         try { res.write(': heartbeat\n\n'); } catch { streams.delete(res); clearInterval(heartbeat); }
       }, 15_000);
@@ -631,6 +799,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/desktop/prefs' && req.method === 'GET') return send(res, 200, prefs());
     if (p === '/api/desktop/hello' && req.method === 'POST') {
+      const wasConnected = desktopStatus().connected;
       const body = await readBody(req);
       for (const key of ['isPackaged', 'autoLaunchSupported', 'traySupported', 'notificationSupported', 'launchedSilently',
         'autoLaunchApplied', 'windowVisible', 'windowFocused']) {
@@ -640,6 +809,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body[key] === 'string' || body[key] === null) desktop[key] = body[key]?.slice(0, 500) || null;
       }
       desktopLastSeen = Date.now();
+      if (!wasConnected) broadcastUpdateStatus();
       return send(res, 200, { ok: true, desktop: desktopStatus() });
     }
     if (p === '/api/scheduler/wake' && req.method === 'POST') {
@@ -669,6 +839,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/state' && req.method === 'GET') {
       store.reloadAll();
       return send(res, 200, {
+        dataDir: DATA_DIR,
         settings: store.settings,
         bridge: { enabled: store.settings.bridgeEnabled, relayStatus: relayStatus(), relayEnabled: store.settings.bridgeRelayEnabled },
         scheduler: schedulerStatus(),
@@ -720,9 +891,75 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (p === '/api/update/status' && req.method === 'GET') {
+      store.reloadSettings();
+      return send(res, 200, { ok: true, ...buildUpdateStatus() });
+    }
+
+    if (p === '/api/update/prepare' && req.method === 'POST') {
+      const { tag, mirror, silent } = await readBody(req);
+      try {
+        let targetTag = typeof tag === 'string' && tag.trim() ? tag.trim() : null;
+        if (!targetTag) {
+          const info = await updater.check();
+          if (info.restartRequired) {
+            return send(res, 200, { ok: true, ...buildUpdateStatus() });
+          }
+          if (!info.hasUpdate || !info.tag) {
+            return send(res, 200, { ok: true, hasUpdate: false, ...buildUpdateStatus() });
+          }
+          targetTag = info.tag;
+        }
+        await updater.prepare(targetTag, { mirror, silent: Boolean(silent) });
+        const snap = buildUpdateStatus();
+        broadcastUpdateStatus(snap);
+        return send(res, 200, { ok: true, ...snap });
+      } catch (e) {
+        const snap = buildUpdateStatus();
+        broadcastUpdateStatus(snap);
+        return send(res, 409, { ok: false, error: e.message, ...snap });
+      }
+    }
+
+    if (p === '/api/update/apply' && req.method === 'POST') {
+      if (state.running || state.funRunning) {
+        return send(res, 409, { ok: false, error: '请等待当前整理结束后再更新' });
+      }
+      const body = await readBody(req);
+      const { tag, mirror } = body;
+      const wantRestart = body.restart !== false;
+      try {
+        const result = await updater.apply(tag, { mirror });
+        const canRestart = wantRestart && desktopStatus().connected;
+        broadcastUpdateStatus();
+        if (canRestart) {
+          setTimeout(() => {
+            broadcast('restart', { reason: 'update', version: result.latest });
+          }, 300);
+        }
+        return send(res, 200, {
+          ok: true,
+          ...result,
+          restartRequired: true,
+          restarting: Boolean(canRestart),
+        });
+      } catch (e) {
+        broadcastUpdateStatus();
+        return send(res, 409, { ok: false, error: e.message, ...buildUpdateStatus() });
+      }
+    }
+
     if (p === '/api/update/check' && req.method === 'POST') {
       try {
-        return send(res, 200, { ok: true, ...await updater.check() });
+        const result = await updater.check();
+        const st = buildUpdateStatus();
+        return send(res, 200, {
+          ok: true,
+          ...result,
+          prepared: Boolean(result.tag && st.state === 'ready' && st.tag === result.tag),
+          restartSupported: st.restartSupported,
+          updateState: st.state,
+        });
       } catch (e) {
         return send(res, 502, { ok: false, error: `检查更新失败：${e.message}` });
       }
@@ -778,7 +1015,7 @@ const server = http.createServer(async (req, res) => {
         s.cardStyle = body.cardStyle;
       }
       const prev = structuredClone(s);
-      for (const key of ['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices', 'notifyOnOrganizeError', 'notifyBeforeDeadline']) {
+      for (const key of ['autoLaunch', 'silentLaunch', 'closeToTray', 'notifyOnNewNotices', 'notifyOnOrganizeError', 'notifyBeforeDeadline', 'autoBackgroundUpdate']) {
         if (typeof body[key] === 'boolean') s[key] = body[key];
       }
       if (prev.autoLaunch !== s.autoLaunch || (s.autoLaunch && prev.silentLaunch !== s.silentLaunch)) s.autoLaunchRevision = Date.now();
@@ -856,6 +1093,12 @@ const server = http.createServer(async (req, res) => {
       }
       saveCoverage(seeded, nowMs);
       broadcast('prefs', prefs());
+      if (prev.autoBackgroundUpdate !== s.autoBackgroundUpdate) {
+        broadcastUpdateStatus();
+        if (s.autoBackgroundUpdate && process.env.QS_DISABLE_AUTO_UPDATE !== '1') {
+          setTimeout(() => { void runBackgroundUpdateCheck(); }, 1000).unref?.();
+        }
+      }
       scheduleTick(0);
       return send(res, 200, { ok: true, settings: s, env: backendStatus(s) });
     }
@@ -1069,7 +1312,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/run' && req.method === 'POST') {
-      const wecomOnly = (await readBody(req))?.scope==='wecom';
+      const body = await readBody(req);
+      const wecomOnly = body?.scope === 'wecom';
       store.reloadSettings();
       if(wecomOnly && !store.settings.groups?.some(g=>isWecom(g.wxid))) return send(res,400,{ok:false,error:'请先在设置中勾选企微会话'});
       if (state.running) return send(res, 409, { ok: false, error: '正在整理中，请稍候' });
@@ -1078,7 +1322,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { ok: false, needsSetup: true, error: `请先配置 ${b.providerName} 的 API Key 或选择账号登录` });
       }
       state.error = null;
-      runOrganize({ trigger: 'manual', wecomOnly });     // 后台跑，前端轮询状态
+      runOrganize({ trigger: 'manual', wecomOnly, strength: body?.extractStrength });     // 后台跑，前端轮询状态
       return send(res, 200, { ok: true, providerName: b.providerName });
     }
 
@@ -1117,6 +1361,7 @@ const server = http.createServer(async (req, res) => {
         }
         const runId = 'paste-' + cryptoId();
         const { added, updated } = store.upsertNotices(todos, { runId, titleSimThreshold });
+        broadcast('notices', {});
         const b = backendStatus(settings);
         finishRun({
           runId, trigger: 'paste', type: 'manual', extractStrength,
@@ -1149,24 +1394,17 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/notice' && req.method === 'POST') {
       const body = await readBody(req);
       store.reloadNotices();
-      const n = store.findNotice(body.id);
+      let n = store.findNotice(body.id);
       if (!n) return send(res, 404, { ok: false, error: '找不到这条通知' });
       if (['new', 'todo', 'done', 'skip'].includes(body.status)) {
-        const prev = n.status;
-        n.status = body.status;
-        if (body.status === 'done' || body.status === 'skip') {
-          n.archivedAt = n.archivedAt || Date.now();
-          n.prevStatus = prev === 'done' || prev === 'skip' ? (n.prevStatus || 'new') : prev;
-        } else {
-          delete n.archivedAt;
-          delete n.prevStatus;
-        }
+        n = applyStatus(body.id, body.status, true);
       }
       if (typeof body.deadline === 'string' || body.deadline === null) {
         if (body.deadline !== undefined) n.deadline = body.deadline || null;
       }
       n.updatedAt = Date.now();
       store.saveNotices();
+      broadcast('notices', {});
       return send(res, 200, { ok: true, notice: n });
     }
 
@@ -1188,15 +1426,15 @@ const server = http.createServer(async (req, res) => {
       delete n.prevStatus;
       n.updatedAt = Date.now();
       store.saveNotices();
+      broadcast('notices', {});
       return send(res, 200, { ok: true, notice: n });
     }
 
     if (p === '/api/notice/delete' && req.method === 'POST') {
       const body = await readBody(req);
-      store.reloadNotices();
-      store.notices = store.notices.filter((n) => n.id !== body.id);
-      store.saveNotices();
-      return send(res, 200, { ok: true });
+      const result = applyNoticeDelete(String(body?.id || ''));
+      if (!result.deleted) return send(res, 404, { ok: false, notFound: true, error: '找不到这条通知' });
+      return send(res, 200, result);
     }
 
     // 一键清空归档：只删已忽略 / 已完成的卡片，活跃与待办一律保留
@@ -1209,6 +1447,7 @@ const server = http.createServer(async (req, res) => {
       store.notices = store.notices.filter((n) => !removedNotices.includes(n));
       const removed = before - store.notices.length;
       store.saveNotices();
+      broadcast('notices', {});
       // 记下被删的标题，后续自动整理不再把它们加回来
       try {
         const file = path.join(DATA_DIR, 'dismissed.json');
@@ -1238,6 +1477,19 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/bridge/push-test' && req.method === 'POST') {
       return send(res, 200, await pushSnapshotToPhone({ push: { kind: 'test', trigger: 'test',
         title: '轻松日程 · 测试推送', body: '跨网加密通道已接通' } }));
+    }
+    if (p === '/api/bridge/push-custom' && req.method === 'POST') {
+      const body = await readBody(req);
+      const title = typeof body?.title === 'string' ? body.title.trim() : '';
+      if (!title) return send(res, 400, { ok: false, error: '推送标题不能为空' });
+      if (title.length > 60) return send(res, 400, { ok: false, error: '推送标题不能超过 60 字' });
+      const msgBody = body?.body == null ? '' : String(body.body).trim();
+      if (msgBody.length > 120) return send(res, 400, { ok: false, error: '推送正文不能超过 120 字' });
+      const noticeId = body?.noticeId ? String(body.noticeId).trim() : null;
+      return send(res, 200, await pushSnapshotToPhone({
+        push: { kind: 'custom', trigger: 'mcp', title, body: msgBody, noticeId },
+        immediate: true,
+      }));
     }
     if (p === '/api/bridge/digest-now' && req.method === 'POST') {
       return send(res, 200, await sendDigest());
@@ -1290,6 +1542,7 @@ function listen(port, attempt = 0) {
     console.log(`\n  轻松日程已启动 → ${url}\n`);
     if (process.env.NO_OPEN !== '1') openUrl(url);
     scheduleTick(0);
+    startAutoUpdateLoop();
     initBridge({ onNoticesUpdated: () => broadcast('notices', {}), phoneSchedule, organize: remoteOrganize, onStatus: () => publishStatus(),
       status: () => ({ running: state.running, lastOrganizeAt: state.lastRunAt, nextOrganizeAt: decision().nextRunAt })
     }).catch((e) => console.error('[轻松打卡连接]', e.message));

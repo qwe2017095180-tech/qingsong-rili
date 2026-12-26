@@ -27,6 +27,7 @@
     </div>
     <button class="btn primary" id="runBtn" type="button">立即整理</button>
     <button class="btn ghost" id="addBtn" type="button" title="添加日程">＋ 添加</button>
+    <button class="btn update-ready-pill" id="updateReadyPill" type="button" hidden>✨ 新版已就绪</button>
     <button class="btn ghost" id="annBtn" type="button" aria-label="更新与公告" title="更新与公告">🔔 公告<span class="dot" id="annDot" hidden></span></button>
   </div>
 </header>
@@ -157,6 +158,34 @@
     <p>外部服务会收到明文标题和摘要，可能包含日程名称与截止时间。请仅使用可信地址。</p>
     <button id="save" class="btn primary">保存地址</button>
   </details>
+  <section class="s-block mcp-card" id="mcpCard">
+    <div class="s-title">AI 个人助理接入（MCP）</div>
+    <p class="s-desc">让小肥鱼、Orca Bot、Claude、Cursor、Codex、WorkBuddy 等 AI 助理在日常聊天中顺手读写待办、追加进展备注，改动实时同步到电脑界面与手机「轻松打卡」。以下配置仅含本机路径，不包含任何密钥。</p>
+    <div class="mcp-field">
+      <div class="mcp-field-head">
+        <span class="mcp-label">本机 HTTP MCP 地址（Streamable HTTP）</span>
+        <button type="button" class="btn ghost mirror-chip" id="copyMcpHttpBtn">复制地址</button>
+      </div>
+      <div class="cmd-box"><code id="mcpHttpUrl">正在加载…</code></div>
+    </div>
+    <div class="mcp-field">
+      <div class="mcp-field-head">
+        <span class="mcp-label">本机 stdio 配置 JSON（粘贴到任意 MCP 客户端）</span>
+        <button type="button" class="btn ghost mirror-chip" id="copyMcpStdioBtn">复制 stdio 配置</button>
+      </div>
+      <pre class="mcp-pre" id="mcpStdioJson">正在加载…</pre>
+    </div>
+    <div class="mcp-field">
+      <div class="mcp-field-head">
+        <span class="mcp-label">AI 助理日常聊天协作规范</span>
+        <button type="button" class="btn primary mirror-chip" id="copyMcpPromptBtn">复制 AI 助理协作提示词</button>
+      </div>
+      <details class="prompt-preview">
+        <summary>预览协作提示词（可粘贴到小肥鱼等个人助理的自定义指令）</summary>
+        <pre id="mcpPromptPreview">正在加载…</pre>
+      </details>
+    </div>
+  </section>
 </template>
 
 <template id="backgroundSettings">

@@ -989,6 +989,7 @@ function showSettingsSection(key) {
   if (next === 'phone') {
     if (app.draft.phone) app.draft.phone.refresh();
     else app.draft.phone = mountPhoneSettings($('phonePane'), toast);
+    loadMcpSettingsInfo();
   }
   scrollTo(0, 0);
 }
@@ -1010,6 +1011,7 @@ function openSettings(section = 'appearance') {
     groups: (s.groups || []).map((g) => ({ ...g })),
     funGroups: (s.funGroups || []).map((g) => ({ ...g })),
     updateMirror: s.updateMirror || '',
+    autoBackgroundUpdate: s.autoBackgroundUpdate !== false,
     extractStrength: Object.hasOwn(EXTRACT_STRENGTHS, s.extractStrength) ? s.extractStrength : 'standard',
     themeColor,
     cardStyle: s.cardStyle,
@@ -1310,6 +1312,7 @@ function renderSettings() {
         <div class="s-title">应用更新</div>
         <div class="s-desc">当前版本 <strong>v${esc(env.version || '—')}</strong></div>
         <label class="inline-toggle"><input type="checkbox" id="autoCheckUpdate" /> 进入应用时自动检查更新</label>
+        <label class="inline-toggle"><input type="checkbox" id="autoBackgroundUpdate" ${d.autoBackgroundUpdate ? 'checked' : ''} /> 后台自动预下载新版本（校验完成后在顶栏提示，一键更新并重启）</label>
         <div style="margin-top:12px">
           <div class="s-desc" style="margin-bottom:6px">更新加速镜像（macOS 与 Windows 默认走镜像加速，失败自动切换备用镜像或直连）</div>
           <input class="s-input" id="updateMirror" style="width:100%" placeholder="默认 https://gh-proxy.com/（填 direct 为直连 GitHub）" value="${esc(d.updateMirror || 'https://gh-proxy.com/')}" />
@@ -1354,13 +1357,53 @@ function renderSettings() {
   bindSettings();
 }
 
+async function copyTextWithToast(text, okMsg) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast(okMsg);
+    } catch {
+      toast('复制失败，请手动选中复制');
+    } finally {
+      ta.remove();
+    }
+  }
+}
+
+async function loadMcpSettingsInfo() {
+  const card = $('mcpCard');
+  if (!card) return;
+  try {
+    const info = await api('/api/mcp/info');
+    if (!info?.ok) throw new Error(info?.error || '获取 MCP 配置失败');
+    const stdioText = JSON.stringify(info.stdioConfig, null, 2);
+    if ($('mcpHttpUrl')) $('mcpHttpUrl').textContent = info.httpUrl || '';
+    if ($('mcpStdioJson')) $('mcpStdioJson').textContent = stdioText;
+    if ($('mcpPromptPreview')) $('mcpPromptPreview').textContent = info.promptSnippet || '';
+    if ($('copyMcpHttpBtn')) $('copyMcpHttpBtn').onclick = () => copyTextWithToast(info.httpUrl, 'HTTP MCP 地址已复制');
+    if ($('copyMcpStdioBtn')) $('copyMcpStdioBtn').onclick = () => copyTextWithToast(stdioText, 'stdio 配置 JSON 已复制');
+    if ($('copyMcpPromptBtn')) $('copyMcpPromptBtn').onclick = () => copyTextWithToast(info.promptSnippet, 'AI 助理协作提示词已复制');
+  } catch (err) {
+    if ($('mcpHttpUrl')) $('mcpHttpUrl').textContent = '获取失败：' + (err?.message || '请确认本地服务正常运行');
+  }
+}
+
 function renderRunLog() {
   const runs = app.data.runs || [];
   if (!runs.length) return '还没有整理记录。';
   return runs.slice(0, 5).map((r) => {
     const t = new Date(r.at);
     const strength = EXTRACT_STRENGTHS[r.extractStrength]?.label;
-    const label = ({ auto: '定时', catchup: '补跑', retry: '重试', source_retry: '补读' })[r.trigger || r.type] || '手动';
+    const label = ({ auto: '定时', catchup: '补跑', retry: '重试', source_retry: '补读', mcp: 'AI 助理' })[r.trigger || r.type] || '手动';
     const when = `<span class="trigger-label">${label}</span> ${t.getMonth() + 1}/${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}${strength && r.extractStrength !== 'standard' ? ` · ${strength}` : ''}`;
     if (r.error) return `<div>${when} · 失败：${esc(r.error)}</div>`;
     const read = r.sourceMessages ? `微信 ${r.sourceMessages.wechat} 条，企微 ${r.sourceMessages.wecom} 条` : `读了 <b>${r.totalMsgs || 0}</b> 条`;
@@ -1727,6 +1770,7 @@ function bindSettings() {
       apiModel: $('apiModel').value.trim(),
       onboardingDone: true,
       updateMirror: $('updateMirror')?.value.trim() || '',
+      autoBackgroundUpdate: $('autoBackgroundUpdate') ? $('autoBackgroundUpdate').checked : d.autoBackgroundUpdate,
     };
   }
   const initial = structuredClone(readDraft());

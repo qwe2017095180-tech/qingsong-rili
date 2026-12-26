@@ -19,9 +19,9 @@ mkdir -p "$OUT/lib" "$OUT/public" "$OUT/data" "$OUT/tools" "$OUT/desktop/build" 
 
 # ── 应用代码 ──
 cp "$ROOT"/server.mjs "$ROOT"/mcp-server.mjs "$ROOT"/wb-bridge.mjs "$ROOT"/version.json "$OUT"/
-cp "$ROOT"/start.bat "$ROOT"/start.ps1 "$ROOT"/INSTALL_FOR_AI.md "$OUT"/
-cp "$ROOT/tools/list_sessions.py" "$OUT/tools/"
-for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs update.mjs scheduler.mjs reminders.mjs extract-strength.mjs theme-color.mjs relay.mjs relay-crypto.mjs deadline-resolver.mjs; do
+cp "$ROOT"/start.bat "$ROOT"/start.ps1 "$ROOT"/INSTALL_FOR_AI.md "$ROOT"/README.md "$OUT"/
+cp "$ROOT/tools/list_sessions.py" "$ROOT/tools/build-wecom-reader.ps1" "$OUT/tools/"
+for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs mcp-core.mjs update.mjs scheduler.mjs reminders.mjs extract-strength.mjs theme-color.mjs relay.mjs relay-crypto.mjs deadline-resolver.mjs source-retry.mjs wecom.mjs wecom-cards.mjs wecom-window.mjs WecomReader.cs; do
   cp "$ROOT/lib/$f" "$OUT/lib/"
 done
 mkdir -p "$OUT/relay"

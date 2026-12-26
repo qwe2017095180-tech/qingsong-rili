@@ -25,7 +25,7 @@ cp "$ROOT"/server.mjs "$ROOT"/mcp-server.mjs "$ROOT"/wb-bridge.mjs "$ROOT"/versi
 cp "$ROOT"/start.command "$ROOT"/workbuddy-login.command "$ROOT"/INSTALL_FOR_AI.md "$ROOT"/README.md "$OUT"/
 chmod +x "$OUT/start.command" "$OUT/workbuddy-login.command"
 
-for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs update.mjs scheduler.mjs reminders.mjs extract-strength.mjs theme-color.mjs relay.mjs relay-crypto.mjs deadline-resolver.mjs; do
+for f in store.mjs wechat.mjs queue.mjs fun-summary.mjs workbuddy-model.mjs model-openai.mjs providers.mjs agents.mjs bridge.mjs mcp-core.mjs update.mjs scheduler.mjs reminders.mjs extract-strength.mjs theme-color.mjs relay.mjs relay-crypto.mjs deadline-resolver.mjs source-retry.mjs wecom.mjs wecom-cards.mjs wecom-window.mjs; do
   cp "$ROOT/lib/$f" "$OUT/lib/"
 done
 mkdir -p "$OUT/relay"

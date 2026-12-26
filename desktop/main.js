@@ -42,6 +42,8 @@ let serverProc = null;
 let serverUrl = null;
 let ownsServer = false;
 let quitting = false;
+let restarting = false;
+let updateState = null;
 let tray, stream, reconnectTimer, heartbeat, forceShow = false, navigating = null;
 let launchedSilently = false, trayHintShown = false, balloonPayload = null;
 let prefs = { autoLaunch: false, silentLaunch: false, closeToTray: true };
@@ -160,6 +162,75 @@ function stopServer() {
   } catch {
     /* 忽略清理失败 */
   }
+}
+
+/** 优雅停止自启服务进程并最多等待 timeoutMs，避免重启时端口残留占用 */
+function stopServerGracefully(timeoutMs = 3000) {
+  if (!serverProc || !ownsServer) return Promise.resolve();
+  const proc = serverProc;
+  const pid = proc.pid;
+  serverProc = null;
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let forceTimer = null;
+    let maxTimer = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceTimer);
+      clearTimeout(maxTimer);
+      resolve();
+    };
+    proc.once('exit', done);
+    proc.once('close', done);
+
+    try {
+      if (process.platform === 'win32') {
+        // 先尝试温和关闭，超时后强制结束进程树
+        spawn('taskkill', ['/PID', String(pid), '/T'], { windowsHide: true });
+        forceTimer = setTimeout(() => {
+          try {
+            spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+          } catch {}
+        }, Math.min(1200, Math.floor(timeoutMs / 2)));
+      } else {
+        process.kill(pid, 'SIGTERM');
+        forceTimer = setTimeout(() => {
+          try { process.kill(pid, 'SIGKILL'); } catch {}
+        }, Math.min(1800, Math.floor(timeoutMs * 0.65)));
+      }
+    } catch {
+      done();
+      return;
+    }
+
+    maxTimer = setTimeout(done, timeoutMs);
+  });
+}
+
+async function relaunchForUpdate() {
+  if (restarting) return;
+  restarting = true;
+  quitting = true;
+  clearInterval(heartbeat);
+  clearTimeout(reconnectTimer);
+  stream?.destroy();
+  stream = null;
+  try {
+    await stopServerGracefully(3000);
+  } catch {}
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {}
+  try {
+    app.relaunch();
+  } catch (err) {
+    console.error('应用重启安排失败:', err);
+  }
+  app.exit(0);
 }
 
 function buildMenu() {
@@ -319,8 +390,18 @@ function refreshTray() {
   const toggle = (key, label) => ({ type: 'checkbox', label, checked: !!prefs[key], click: item => {
     request('/api/settings', { [key]: item.checked }).then(data => applyPrefs(data.settings)).catch(err => { console.error(err); refreshTray(); });
   } });
+  const updateItems = (updateState?.state === 'ready' && updateState?.latest)
+    ? [{
+        label: `更新至 v${updateState.latest}（已下载）`,
+        click: () => {
+          request('/api/update/apply', { tag: updateState.tag, restart: true })
+            .catch(() => showMainWindow({ tab: 'settings', stab: 'system' }));
+        },
+      }]
+    : [];
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: line, enabled: false }, { label: '打开轻松日程', click: () => showMainWindow() },
+    ...updateItems,
     { label: status.running ? '正在整理中…' : '立即整理', enabled: !status.running,
       click: () => request('/api/run', {}).catch(() => showMainWindow({ tab: 'settings', stab: 'ai' })) },
     { type: 'separator' },
@@ -414,6 +495,8 @@ function connectStream() {
           const data = JSON.parse(match[2]);
           if (match[1] === 'prefs') applyPrefs(data);
           if (match[1] === 'status') { status = data; refreshTray(); }
+          if (match[1] === 'update') { updateState = data; refreshTray(); }
+          if (match[1] === 'restart') { void relaunchForUpdate(data); }
           if (match[1] === 'notification') deliver(data);
           if (match[1] === 'hello') { hello(); pullPending(); }
         } catch (error) { console.error(error.message); }
@@ -438,6 +521,7 @@ async function bootstrap() {
     serverUrl = await findRunningServer() || await startServer();
     const data = await request('/api/state');
     status = { relayStatus: data.bridge?.relayStatus, running: data.state.running, scheduler: data.scheduler };
+    updateState = await request('/api/update/status').catch(() => null);
     applyPrefs(data.settings);
     if (forceShow || !launchedSilently || !tray) showMainWindow();
     connectStream();
