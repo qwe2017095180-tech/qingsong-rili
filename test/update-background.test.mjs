@@ -628,11 +628,12 @@ test('isolated server.mjs exposes /api/update/status, prepare, apply and broadca
     assert.equal(prepRes.data.tag, 'v1.5.0');
     assert.equal(prepRes.data.latest, '1.5.0');
     assert.equal(prepRes.data.restartSupported, true);
+    assert.equal(prepRes.data.restartRequestedAt, 0);
 
     const sseReady = await nextEvent('update', (u) => u.state === 'ready' && u.tag === 'v1.5.0');
     assert.equal(sseReady.latest, '1.5.0');
 
-    // 6. 触发应用更新 /api/update/apply 并验证 SSE 收到 event: restart 广播
+    // 6. 触发应用更新 /api/update/apply 并验证 SSE 收到 event: restart 广播及 restartRequestedAt
     const applyRes = await reqJson('/api/update/apply', { tag: 'v1.5.0', restart: true });
     assert.equal(applyRes.status, 200);
     assert.equal(applyRes.data.ok, true);
@@ -642,6 +643,10 @@ test('isolated server.mjs exposes /api/update/status, prepare, apply and broadca
 
     const sseRestart = await nextEvent('restart');
     assert.deepEqual(sseRestart, { reason: 'update', version: '1.5.0' });
+
+    const statusAfterApply = await reqJson('/api/update/status');
+    assert.equal(statusAfterApply.status, 200);
+    assert.ok(statusAfterApply.data.restartRequestedAt > 0);
 
     // 7. 验证隔离绿色包目录文件已替换且受保护文件完好无损
     assert.equal(JSON.parse(readFileSync(path.join(greenRoot, 'version.json'), 'utf8')).version, '1.5.0');

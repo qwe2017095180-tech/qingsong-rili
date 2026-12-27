@@ -2,6 +2,7 @@
 #import <WebKit/WebKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <CFNetwork/CFNetwork.h>
+#include <signal.h>
 
 #pragma mark - JSON value helpers
 
@@ -48,6 +49,7 @@ static NSError *QSError(NSString *message) {
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, copy) NSDictionary *lastPrefs;
 @property (nonatomic, copy) NSDictionary *desktopState;
+@property (nonatomic, copy) NSDictionary *updateState;
 @property (nonatomic, copy) NSDictionary *pendingNavigation;
 @property (nonatomic, strong) NSMutableSet<NSString *> *inFlight;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *delivered;
@@ -56,8 +58,9 @@ static NSError *QSError(NSString *message) {
 @property (nonatomic) BOOL authRequestInFlight;
 @property (nonatomic, copy) NSString *notifyError;
 @property (nonatomic, copy) NSString *traySignature;
-@property (nonatomic) BOOL ownsServer, quitting, silent, closeToTray, autoLaunchApplied;
-@property (nonatomic) BOOL prefsPending, queuePending, statePending, pageReady, trayMenuOpen;
+@property (nonatomic) double serverReadyAt;
+@property (nonatomic) BOOL ownsServer, quitting, restarting, silent, closeToTray, autoLaunchApplied;
+@property (nonatomic) BOOL prefsPending, queuePending, statePending, updatePending, pageReady, trayMenuOpen;
 @end
 
 @implementation QingsongAppDelegate
@@ -290,8 +293,10 @@ static NSError *QSError(NSString *message) {
 - (NSString *)traySignatureString {
     NSString *relay = [self relayStatus] ?: @"";
     BOOL digestEnabled = relay.length > 0 && ![relay isEqualToString:@"disabled"];
-    return [NSString stringWithFormat:@"%@|%d|%d|%@|%d|%d|%d",
-        [self statusLine], [self isOrganizing] ? 1 : 0, digestEnabled ? 1 : 0, relay,
+    NSString *updState = QSStringValue(self.updateState[@"state"]) ?: @"";
+    NSString *updLatest = QSStringValue(self.updateState[@"latest"]) ?: @"";
+    return [NSString stringWithFormat:@"%@|%d|%d|%@|%@|%@|%d|%d|%d",
+        [self statusLine], [self isOrganizing] ? 1 : 0, digestEnabled ? 1 : 0, relay, updState, updLatest,
         QSBoolValue(self.lastPrefs[@"autoLaunch"], NO) ? 1 : 0,
         QSBoolValue(self.lastPrefs[@"silentLaunch"], NO) ? 1 : 0,
         QSBoolValue(self.lastPrefs[@"closeToTray"], YES) ? 1 : 0];
@@ -332,6 +337,14 @@ static NSError *QSError(NSString *message) {
 
     [self addTrayItem:menu title:[self statusLine] action:nil enabled:NO];
     [self addTrayItem:menu title:@"打开轻松日程" action:@selector(showMainWindow) enabled:YES];
+    NSString *updState = QSStringValue(self.updateState[@"state"]);
+    NSString *updLatest = QSStringValue(self.updateState[@"latest"]);
+    if ([updState isEqualToString:@"ready"] && updLatest.length > 0) {
+        [self addTrayItem:menu
+                    title:[NSString stringWithFormat:@"更新至 v%@（已下载）", updLatest]
+                   action:@selector(applyPreparedUpdate)
+                  enabled:!self.restarting];
+    }
     BOOL running = [self isOrganizing];
     [self addTrayItem:menu title:running ? @"正在整理中…" : @"立即整理" action:@selector(organizeNow) enabled:!running];
     [menu addItem:[NSMenuItem separatorItem]];
@@ -487,9 +500,56 @@ static NSError *QSError(NSString *message) {
     [self api:@"/api/notifications/ack" body:@{@"id":identifier} completion:nil];
 }
 
+- (void)applyPreparedUpdate {
+    if (self.restarting) return;
+    NSString *tag = QSStringValue(self.updateState[@"tag"]) ?: @"";
+    [self api:@"/api/update/apply" body:@{@"tag": tag, @"restart": @YES} completion:^(NSDictionary *result) {
+        if (QSBoolValue(result[@"restarting"], NO)) {
+            [self relaunchForUpdate];
+        } else {
+            self.pendingNavigation = @{@"tab": @"settings", @"stab": @"system"};
+            [self showMainWindow];
+        }
+    }];
+}
+
+- (void)relaunchForUpdate {
+    if (self.restarting) return;
+    self.restarting = YES;
+    self.quitting = YES;
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+
+    NSTask *task = self.ownsServer ? self.serverTask : nil;
+    if (task) task.terminationHandler = nil;
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (task && task.isRunning) {
+            pid_t pid = task.processIdentifier;
+            [task terminate];
+            for (int i = 0; i < 25 && task.isRunning; i++) {
+                [NSThread sleepForTimeInterval:0.1];
+            }
+            if (task.isRunning && pid > 0) kill(pid, SIGKILL);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self resetServerResources];
+            if (bundlePath.length > 0 && [bundlePath hasSuffix:@".app"]) {
+                NSTask *reopen = [[NSTask alloc] init];
+                reopen.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+                reopen.arguments = @[@"-c", @"sleep 0.6; /usr/bin/open -n \"$1\"", @"_", bundlePath];
+                [reopen launchAndReturnError:nil];
+            }
+            [NSApp terminate:nil];
+        });
+    });
+}
+
 #pragma mark - Polling
 
 - (void)pollDesktop {
+    if (self.restarting || self.quitting) return;
     [self hello];
     if (!self.prefsPending) {
         self.prefsPending = YES;
@@ -507,6 +567,19 @@ static NSError *QSError(NSString *message) {
             NSDictionary *settings = QSDictionaryValue(result[@"settings"]);
             if (settings) [self syncPrefs:settings];
             [self updateTrayStatus];
+        }];
+    }
+    if (!self.updatePending) {
+        self.updatePending = YES;
+        [self api:@"/api/update/status" body:nil completion:^(NSDictionary *result) {
+            self.updatePending = NO;
+            if (!result) return;
+            self.updateState = result;
+            [self updateTrayStatus];
+            NSNumber *restartAt = QSNumberValue(result[@"restartRequestedAt"]);
+            if (restartAt.doubleValue > 0 && restartAt.doubleValue >= self.serverReadyAt - 5000.0) {
+                [self relaunchForUpdate];
+            }
         }];
     }
     if (self.queuePending) return;
@@ -527,6 +600,7 @@ static NSError *QSError(NSString *message) {
 - (void)serverReady {
     [self.pollTimer invalidate];
     self.pageReady = NO;
+    self.serverReadyAt = NSDate.date.timeIntervalSince1970 * 1000.0;
     if (self.webView) [self goHome];
     [self pollDesktop];
     __weak typeof(self) weakSelf = self;
@@ -974,7 +1048,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 }
 
 - (void)handleUnexpectedServerExit {
-    if (self.quitting) return;
+    if (self.quitting || self.restarting) return;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     self.prefsPending = NO;

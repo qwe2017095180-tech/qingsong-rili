@@ -474,10 +474,13 @@ function publishStatus(result) {
   if (streams.size) broadcast('status', { relayStatus: relayStatus(), running: state.running, scheduler: schedulerStatus(result) });
 }
 
+let restartRequestedAt = 0;
+
 function buildUpdateStatus(st = updater.status()) {
   return {
     ...st,
     restartSupported: desktopStatus().connected,
+    restartRequestedAt,
     autoBackgroundUpdate: store.settings.autoBackgroundUpdate !== false,
   };
 }
@@ -931,6 +934,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = await updater.apply(tag, { mirror });
         const canRestart = wantRestart && desktopStatus().connected;
+        if (canRestart) restartRequestedAt = Date.now();
         broadcastUpdateStatus();
         if (canRestart) {
           setTimeout(() => {
