@@ -18,7 +18,7 @@ import { ModelOutputLengthError } from './lib/model-openai.mjs';
 import { summarizeFunWithModel } from './lib/fun-summary.mjs';
 import { activeProviderId, getProvider, isValidProviderId } from './lib/providers.mjs';
 import { pending, recent, complete } from './lib/queue.mjs';
-import { initBridge, bridgeInfo, relayStatus, configureBridge, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices, applyNoticeUpdate, applyNoticeDelete, applyStatus } from './lib/bridge.mjs';
+import { initBridge, bridgeInfo, relayStatus, configureBridge, importPairingUri, resetSecret, pushSnapshotToPhone, reconnectAndPoll, setBridgeEnabled, resetToken, createAgendaNotices, applyNoticeUpdate, applyNoticeDelete, applyStatus } from './lib/bridge.mjs';
 import { createMcpHandler, buildMcpInfo } from './lib/mcp-core.mjs';
 import { createUpdater, normalizeMirrorPrefix } from './lib/update.mjs';
 import { detectLocalAgents, cleanLaunchEnv, launchLocalAgent } from './lib/agents.mjs';
@@ -389,14 +389,21 @@ async function runFun() {
 const ARCHIVE_TTL = 7 * 86400 * 1000;
 
 function purgeArchived() {
-  store.reloadNotices();
   const cutoff = Date.now() - ARCHIVE_TTL;
-  const before = store.notices.length;
-  store.notices = store.notices.filter((n) => !(n.archivedAt && n.archivedAt < cutoff));
-  if (store.notices.length !== before) {
+  const removed = removeArchived(n => n.archivedAt && n.archivedAt < cutoff);
+  if (removed.length) console.log(`[归档] 清理 ${removed.length} 条超过 7 天的归档`);
+}
+
+function removeArchived(matches) {
+  store.reloadNotices();
+  const removed = store.notices.filter(matches);
+  if (removed.length) {
+    store.notices = store.notices.filter(n => !matches(n));
+    store.recordDeletions(removed.map(n => n.id));
     store.saveNotices();
-    console.log(`[归档] 清理 ${before - store.notices.length} 条超过 7 天的归档`);
+    broadcast('notices', {});
   }
+  return removed;
 }
 
 const startupAt = Date.now();
@@ -1443,15 +1450,9 @@ const server = http.createServer(async (req, res) => {
 
     // 一键清空归档：只删已忽略 / 已完成的卡片，活跃与待办一律保留
     if (p === '/api/archive/clear' && req.method === 'POST') {
-      store.reloadNotices();
-      const before = store.notices.length;
-      const removedNotices = store.notices.filter(
-        (n) => n.status === 'done' || n.status === 'skip' || n.archivedAt
-      );
-      store.notices = store.notices.filter((n) => !removedNotices.includes(n));
-      const removed = before - store.notices.length;
-      store.saveNotices();
-      broadcast('notices', {});
+      const removedNotices = removeArchived(n => n.status === 'done' || n.status === 'skip' || n.archivedAt);
+      const removed = removedNotices.length;
+      if (!removed) return send(res, 200, { ok: true, removed, remaining: store.notices.length });
       // 记下被删的标题，后续自动整理不再把它们加回来
       try {
         const file = path.join(DATA_DIR, 'dismissed.json');
@@ -1467,6 +1468,14 @@ const server = http.createServer(async (req, res) => {
     // iBetter 连接（只在本机 127.0.0.1 页面服务上可调，用于 bridge.html 配对页）
     if (p === '/api/bridge/info' && req.method === 'GET') {
       return send(res, 200, { ok: true, ...bridgeInfo(), themeColor: store.settings.themeColor });
+    }
+    if (p === '/api/bridge/import-pairing' && req.method === 'POST') {
+      try {
+        const body = await readJsonStrict(req, 8192);
+        const info = await importPairingUri(body?.uri);
+        scheduleTick(0);
+        return send(res, 200, { ok: true, ...info });
+      } catch (error) { return send(res, error.status || 400, { ok: false, error: error.message }); }
     }
     if (p === '/api/bridge/settings' && req.method === 'POST') {
       try {

@@ -41,6 +41,10 @@ function mountPhoneSettings(root, notify) {
     $('seen').classList.toggle('is-error', Boolean(s.relayError));
     $('seen').textContent = s.relayError || '校园网 / 4G / 5G' + (s.lastPhoneSeenAt ? ' · 手机最近在线 ' + when(s.lastPhoneSeenAt) : '');
     if (s.lastPhoneVersion && !s.relayError) $('seen').textContent += ' · v' + s.lastPhoneVersion;
+    if (s.lastPeerSyncAt) {
+      $('seen').textContent += ' · 另一台电脑同步于 ' + when(s.lastPeerSyncAt)
+        + (s.lastPeerDeviceName ? '（' + s.lastPeerDeviceName + '）' : '');
+    }
     if (s.relayError && /429/.test(s.relayError)) {
       const adv = root.querySelector('details.advanced');
       if (adv && !adv.dataset.autoOpened) { adv.open = true; adv.dataset.autoOpened = '1'; }
@@ -107,6 +111,26 @@ function mountPhoneSettings(root, notify) {
   $('copy').onclick = async () => {
     try { await navigator.clipboard.writeText(info.pairingUri); feedback('配对口令已复制'); }
     catch { feedback('无法复制，请用手机扫码'); }
+  };
+  $('importPairing').onclick = async () => {
+    const input = $('pairingUri');
+    const uri = input.value.trim();
+    if (!uri) { feedback('请先粘贴另一台电脑的配对口令'); input.focus(); return; }
+    $('importPairing').disabled = true;
+    ++revision;
+    try {
+      const s = await request('import-pairing', { uri });
+      ++revision;
+      input.value = '';
+      render(s);
+      $('bridgeRelayUrl').value = s.relayUrl;
+      feedback('已加入多设备同步，正在与另一台电脑和手机合并日程');
+      await refresh();
+    } catch (error) { feedback(error.message); }
+    finally { $('importPairing').disabled = false; }
+  };
+  $('pairingUri').onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('importPairing').click(); }
   };
   for (const key of ['reset', 'resetSecret']) $(key).onclick = () => {
     if (confirm('重置后需要重新配对，确定继续？')) save({}, key === 'reset' ? 'reset' : 'reset-secret');

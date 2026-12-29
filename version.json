@@ -1,7 +1,7 @@
 {
-  "version": "1.5.0",
-  "releasedAt": "2026-12-26",
-  "notes": "新增 AI 个人助理 MCP 扩展（stdio + 本机 HTTP /mcp 双传输、13 个待办/进展/简报/推手机工具与双端实时联动）、后台静默预下载与一键自动重启更新（同时兼容 Git 与绿色压缩包安装），并合入本机企业微信收录、按会话补读与分类置顶。",
+  "version": "1.6.0",
+  "releasedAt": "2026-12-29",
+  "notes": "协议 v2.2 多设备合并同步：Mac、Windows 与手机共用同一条配对口令自动合并待办与删除状态，内置跨电脑同微信语义去重、防回声双通道监听、手机离线接力同步，以及设置页一键「导入另一台电脑的口令」。",
   "repo": "qwe2017095180-tech/qingsong-rili",
   "download": "https://github.com/qwe2017095180-tech/qingsong-rili/releases/latest"
 }

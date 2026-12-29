@@ -78,6 +78,14 @@ hr {border:0;border-top:1px solid var(--line);margin:20px 0}
 <div class="row"><button id="test" class="btn ghost">发送测试推送</button><button id="digest" class="btn primary">立即发送今日汇总</button></div>
 </section>
 </div>
+<section style="margin-bottom:18px">
+<h2>多电脑打通（Mac ↔ Win）</h2>
+<p>把另一台电脑复制出来的配对口令粘贴到这里，Mac、Windows 和手机即可共用同一条加密通道自动合并通知，不会互相覆盖。</p>
+<div class="pairing-import">
+<input id="pairingUri" class="s-input" type="password" autocomplete="off" spellcheck="false" aria-label="另一台电脑的配对口令" placeholder="粘贴另一台电脑的 qingsong://pair?... 口令">
+<button id="importPairing" class="btn primary" type="button">加入多设备同步</button>
+</div>
+</section>
 <details class="advanced"><summary>进阶设置 · 中继服务器与外部提醒</summary>
 <label>启用跨网加密通道<input type="checkbox" id="bridgeRelayEnabled"></label>
 <label>中继服务器<input type="url" id="bridgeRelayUrl" placeholder="https://ntfy.tedomum.fr"></label>

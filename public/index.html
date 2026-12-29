@@ -131,6 +131,14 @@
     </div>
   </section>
   <section class="s-block">
+    <div class="s-title">多电脑打通（Mac ↔ Win）</div>
+    <p>把另一台电脑复制出来的配对口令粘贴到这里，Mac、Windows 和手机即可共用同一条加密通道自动合并通知，不会互相覆盖。</p>
+    <div class="pairing-import">
+      <input id="pairingUri" class="s-input" type="password" autocomplete="off" spellcheck="false" aria-label="另一台电脑的配对口令" placeholder="粘贴另一台电脑的 qingsong://pair?... 口令">
+      <button id="importPairing" class="btn primary" type="button">加入多设备同步</button>
+    </div>
+  </section>
+  <section class="s-block">
     <div class="s-title">手机推送</div>
     <label class="switch">整理出新日程时立即推送<input id="bridgePushOnNewNotices" type="checkbox"></label>
     <label class="switch">定时推送待办汇总<input id="phonePushEnabled" type="checkbox"></label>
